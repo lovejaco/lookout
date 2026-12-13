@@ -67,6 +67,25 @@ class HandlerTest(unittest.TestCase):
         defaults.update(kw)
         return handler.plan_review(self.policy, **defaults)
 
+    def test_required_files_precede_tests_and_optional_readme_does_not_hold_approval(self):
+        def chunk(path, text):
+            return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -0,0 +1 @@\n+{text}\n"
+
+        code = chunk("src/core.py", "value = 1")
+        instruction = chunk("AGENTS.md", "Review changed files")
+        linked = chunk("tests/test_core.py", "assert value == 1")
+        other = chunk("tests/test_other.py", "assert ok")
+        readme = chunk("plugins/review/README.md", "x" * 900)
+        self.policy["budgets"]["max_diff_chars"] = len(code + instruction + linked)
+        plan, _ = self._plan(readme + other + linked + instruction + code, title="update core")
+        self.assertCountEqual(plan["included_files"], ["src/core.py", "AGENTS.md", "tests/test_core.py"])
+        self.assertCountEqual(plan["omitted_test_doc_files"], ["plugins/review/README.md", "tests/test_other.py"])
+        self.assertFalse(plan["partial_review"])
+        self.assertEqual(plan["pending_after"], [])
+        plan, _ = self._plan(code + chunk("AGENTS.md", "x" * 900), title="update core")
+        self.assertTrue(plan["partial_review"])
+        self.assertEqual(plan["pending_after"], ["AGENTS.md"])
+
     def test_light_pr_has_zero_handler_llm_calls_and_single_sonnet_slot(self):
         plan, prompts = self._plan(LOCALE_DIFF, title="copy: update email")
         self.assertEqual(plan["tier"], "light")

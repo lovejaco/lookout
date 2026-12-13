@@ -36,6 +36,9 @@
     "**/*_test.py",
     "**/*_test.go",
     "docs/**",
+    "**/README.md",
+    "**/CHANGELOG.md",
+    "**/CONTRIBUTING.md",
     "*.md",
     "*.mdx"
   ],
