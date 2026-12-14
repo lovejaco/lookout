@@ -49,10 +49,19 @@ def is_coverage_exempt(path: str, policy: dict) -> bool:
         part.lower() in {"prompt", "prompts", "instructions", "guidelines", "rules"} for part in p.parts[:-1]
     ):
         return False
+    # Canonicalize only standard document names, after protecting instruction paths.
+    # Keep the exemption opt-in through the corresponding policy glob.
+    doc = re.fullmatch(
+        r"(README|CHANGELOG|CONTRIBUTING)(?:\.[a-z]{2,3}(?:[-_][a-z]{4})?(?:[-_](?:[a-z]{2}|[0-9]{3}))?)?\.md",
+        p.name, re.IGNORECASE | re.ASCII,
+    )
     globs = policy.get("coverage_exempt_globs")
     if globs is None:
         tests = (policy.get("types", {}).get("test_only") or {}).get("path_globs", [])
-        globs = [*tests, "docs/**", "*.md", "*.mdx"]
+        globs = [*tests, "**/docs/*.md", "**/docs/*.mdx", "**/docs/*.rst", "**/docs/*.adoc",
+                 "**/README.md", "**/CHANGELOG.md", "**/CONTRIBUTING.md", "*.md", "*.mdx"]
+    if doc and f"**/{doc[1].upper()}.md" in globs:
+        return True
     return any(match_glob(path, g) if "/" in g else
                (len(p.parts) == 1 and fnmatch.fnmatch(p.name, g)) for g in globs)
 

@@ -222,6 +222,16 @@ class HighSignalGateTest(unittest.TestCase):
                      "docs/prompts/system.md", "skills/probe/SKILL.md", "prompts/README.md"):
             self.assertFalse(handler._is_coverage_exempt(path, self.policy), path)
 
+    def test_document_variants_follow_policy_and_protect_code(self):
+        for policy in (self.policy, {}):
+            for path in ("a/ReadMe.en.MD", "a/CHANGELOG.zh-Hant.md", "b/contributing.pt_BR.md",
+                         "docs/guide.mdx", "docs/intro.md", "README.ko.md"):
+                self.assertTrue(handler._is_coverage_exempt(path, policy), path)
+            for path in ("docs/build.py", "docs/scripts/run", "docs/runtime.ts", "a/README.build.md",
+                         "a/readme.en.md.sh", "docs/prompts/readme.en.md", "docs/AGENTS.override.md"):
+                self.assertFalse(handler._is_coverage_exempt(path, policy), path)
+        self.assertFalse(handler._is_coverage_exempt("a/readme.ko.md", {"coverage_exempt_globs": []}))
+
     def test_compact_doc_hunks_preserve_changes_and_locations(self):
         path = "plugins/review/README.md"
         header = f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
