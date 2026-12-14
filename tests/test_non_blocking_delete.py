@@ -96,6 +96,103 @@ class NonBlockingDeleteTest(unittest.TestCase):
         return dict(state="COMMENTED", commit_id=head, body=body, id=92,
                     html_url=f"https://github.com/{repo}/pull/{pr}#pullrequestreview-92")
 
+    def _hold_decision(self):
+        req = self._decision()
+        result = {"mode": "pass_gap", "pass_gap": {"version": "v5",
+                  "recommended_action": {"action": "hold_and_recheck"}},
+                  "groups": [
+                      {"plain_title": "미사용 날짜", "gap_verdict": "likely_missed_blocker",
+                       "sources": [{"url": "https://github.com/acme/web-app/pull/4201#issuecomment-42"}]},
+                      {"plain_title": "계약일", "gap_verdict": "likely_missed_blocker",
+                       "sources": [{"url": "https://github.com/acme/web-app/pull/999#issuecomment-11"}]},
+                      {"plain_title": "참고", "gap_verdict": "contract_non_blocking"}]}
+        with db.connect() as c:
+            c.execute("""INSERT INTO pr_comment_digests
+                (card_id,repo,pr_number,head_sha,status,engine,result_json,comments_total,reviews_total,created_at,updated_at)
+                VALUES (?, 'acme/web-app',4201,?,'ready','codex',?,3,2,1,1)""",
+                      (req["card_id"], HEAD1, json.dumps(result)))
+        self.live = dict(self.pr.return_value, comments={"totalCount": 3}, reviews={"totalCount": 2})
+        self.enterContext(mock.patch.object(ghclient, "pr_states", return_value={("acme/web-app", 4201): self.live}))
+        self.old_request = req
+        plan = self.board_card()["review_submission"]
+        return dict(req, action="review_hold", revision=plan["revision"], confirm_hold=True, body="수정 확인까지 승인 보류")
+
+    @unittest.skipUnless(shutil.which("node"), "node not installed")
+    def test_hold_editor_limits_draft_to_selected_issues(self):
+        from tests.test_advanced_models import _js_fn
+
+        harness = """
+const assert = require('node:assert/strict');
+const hold = {intro:'승인 보류', issues:[{title:'첫째',url:'link'}, {title:'둘째',url:'link'}]};
+const card = {id:1,kind:'approve',review_submission:{hold,approve:'LGTM'}};
+assert.equal(holdDraft(hold,[]),'');
+assert.equal(holdDraft(hold,[0,1]).split('link').length,2);
+assert(!holdDraft(hold,[1]).includes('첫째'));
+assert(holdDraft(hold,[1]).includes('둘째'));
+assert(reviewActionButton(card).includes('승인 보류 코멘트 작성'));
+assert(!reviewActionButton(card).includes('submitGate'));
+assert(reviewActionButton(card,true).includes('submitGate'));
+hold.issues[0].title='</textarea><script>';
+assert(!holdEditor(card).includes('</textarea><script>'));
+"""
+        code = "\n".join(_js_fn(dashboard.HTML, name)
+                          for name in ("esc", "holdDraft", "holdEditor", "reviewActionButton"))
+        subprocess.run(["node", "-e", code + harness], check=True)
+
+    def test_hold_posts_only_edited_text_and_restores_review(self):
+        req = self._hold_decision()
+        plan = self.board_card()["review_submission"]
+        issues = plan["hold"]["issues"]
+        self.assertEqual([i["title"] for i in issues], ["미사용 날짜", "계약일"])
+        self.assertIn("issuecomment-42", issues[0]["url"])
+        self.assertFalse(issues[1]["url"])
+        self.assertFalse(dashboard.submit_review(self.old_request)["ok"])
+        self.assertEqual(dashboard.submit_review(req)["mode"], "hold")
+        self.assertFalse(dashboard.submit_review(req)["ok"])
+        self.post.assert_called_once()
+        self.assertEqual(self.post.call_args.args[2].split("\n\n<!--")[0], req["body"])
+        self.assertEqual(self.post.call_args.args[3], HEAD1)
+        self.kick.assert_not_called()
+        self.approve.assert_not_called()
+        card, = dashboard.build_board()
+        self.assertEqual((card["kind"], card["status"]), ("review", "commented"))
+        self.assertEqual(card["comments"][-1]["body"], req["body"])
+        with db.connect() as c:
+            self.assertIsNone(c.execute("SELECT comment_id FROM findings").fetchone()[0])
+
+    def test_hold_requires_fresh_evidence_and_explicit_body(self):
+        req = self._hold_decision()
+        for patch in ({"body": ""}, {"body": " "}, {"body": 2}, {"body": "a" * 4001},
+                      {"body": "<!-- fake -->"}, {"confirm_hold": False}, {"revision": "stale"}):
+            self.assertFalse(dashboard.submit_review(dict(req, **patch))["ok"])
+        for patch in ({"comments": {"totalCount": 4}}, {"reviews": {}}, {"headRefOid": HEAD0},
+                      {"isDraft": True}, {"state": "CLOSED"}):
+            with mock.patch.dict(self.live, patch):
+                self.assertFalse(dashboard.submit_review(req)["ok"])
+        with mock.patch.dict(config.CFG, dry_run_comments=True):
+            self.assertFalse(dashboard.submit_review(req)["ok"])
+        with mock.patch.object(approver.settings, "is_post_paused", return_value=True):
+            self.assertFalse(dashboard.submit_review(req)["ok"])
+        with db.connect() as c:
+            c.execute("UPDATE pr_comment_digests SET status='running'")
+        self.assertFalse(self.board_card()["review_submission"]["hold"])
+        self.assertFalse(dashboard.submit_review(req)["ok"])
+        self.post.assert_not_called()
+        self.kick.assert_not_called()
+
+    def test_hold_timeout_recovers_as_hold_without_reposting(self):
+        req = self._hold_decision()
+        self.post.side_effect = TimeoutError()
+        self.assertFalse(dashboard.submit_review(req)["ok"])
+        self.assertEqual(self.board_card()["status"], "review_posting")
+        self.assertFalse(dashboard.submit_review(req)["ok"])
+        receipt = self._receipt(*self.post.call_args.args)
+        with mock.patch.object(ghclient, "find_review_comment", return_value=receipt):
+            self.assertEqual(dashboard.submit_review(dict(req, action="review_check"))["mode"], "hold")
+        self.assertEqual(dashboard.build_board()[0]["status"], "commented")
+        self.post.assert_called_once()
+        self.kick.assert_not_called()
+
     def test_submission_failure_returns_safe_error_without_approval(self):
         req = self._decision()
         self.pr.side_effect = RuntimeError("private detail")

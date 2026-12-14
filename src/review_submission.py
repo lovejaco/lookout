@@ -1,9 +1,10 @@
 """Explicit dashboard review decisions. A COMMENT never enters the approval queue."""
 import hashlib
 import json
+import re
 import uuid
 
-from . import approver, db, ghclient, profiles, settings
+from . import approver, comment_digest, db, ghclient, health, profiles, settings
 from .config import CFG
 
 STALE = "리뷰 상태나 본문이 변경되었습니다. 카드를 다시 열어 확인해 주세요."
@@ -11,7 +12,7 @@ UNKNOWN = "코멘트 전송 결과를 확인하지 못했습니다. 게시 결�
 
 
 def _error(reason):
-    return {"ok": False, "reason": reason}
+    return {"ok": False, "reason": reason, "check_post": reason == UNKNOWN}
 
 
 def _read(c, card_id):
@@ -43,7 +44,64 @@ def _hold_response(c, card, held):
     }
 
 
-def preview(c, card):
+def _hold_options(c, card, digest_data):
+    """Only the latest unresolved gap on this gate can supply a hold draft."""
+    if card["status"] != "approve_blocked":
+        return None
+    data = digest_data or comment_digest.lookup(c, card_id=card["id"])
+    d = data.get("digest") or {}
+    result = d.get("result") or {}
+    pg = result.get("pass_gap") or {}
+    if (d.get("status") != "ready" or d.get("head_sha") != card["head_sha"]
+            or d.get("card_id") != card["id"] or data.get("stale_activity")
+            or result.get("mode") != "pass_gap" or pg.get("version") != comment_digest.PASS_GAP_PROMPT_VERSION
+            or (pg.get("recommended_action") or {}).get("action") != "hold_and_recheck"):
+        return None
+    sig = health.get(c, card["repo"], card["pr_number"])
+    if sig and sig["head_sha"] != card["head_sha"]:
+        return None
+    lens = _meta(card).get("gap_lens_resolution") or {}
+    if (lens.get("status") == "cleared" and lens.get("digest_id")
+            and lens["digest_id"] in (d["id"], pg.get("cleared_by_digest"))):
+        return None
+    issues = []
+    for group in result.get("groups") or []:
+        if group.get("gap_verdict") != "likely_missed_blocker":
+            continue
+        title = comment_digest._sanitize_output_text(group.get("plain_title"), 160)
+        if not title:
+            continue
+        urls = (comment_digest._strict_pr_url(card["repo"], card["pr_number"], src.get("url"))
+                for src in group.get("sources") or [])
+        issues.append({"title": title, "url": next(filter(None, urls), "")})
+    if not issues:
+        return None
+    author = _meta(card).get("author") or ""
+    mention = f"@{author} " if re.fullmatch(r"[A-Za-z0-9-]{1,39}", author) else ""
+    return {"digest_id": d["id"], "issues": issues,
+            "intro": f"{mention}`{card['head_sha'][:10]}` 기준으로 아래 쟁점을 확인할 때까지 승인을 보류합니다."}
+
+
+def _check_hold(c, card, hold, info):
+    if not hold:
+        return STALE
+    row = c.execute("SELECT comments_total, reviews_total FROM pr_comment_digests WHERE id=?",
+                    (hold["digest_id"],)).fetchone()
+    for key in ("comments", "reviews"):
+        count = (info.get(key) or {}).get("totalCount")
+        if count is None or count != row[key + "_total"]:
+            return "댓글 또는 리뷰 현황이 달라졌습니다. 간극을 다시 대조해 주세요."
+    source = approver.gate_source_review(c, card)
+    if not source or source["status"] != "archived" or c.execute(
+        """SELECT 1 FROM cards WHERE kind='review' AND repo=? AND pr_number=?
+           AND id>? AND status NOT IN ('archived','failed') LIMIT 1""",
+        (card["repo"], card["pr_number"], source["id"]),
+    ).fetchone():
+        return STALE
+    return None
+
+
+def preview(c, card, *, digest_data=None):
     """Bind the user's decision to the exact gate, head and generated evidence."""
     meta = _meta(card)
     receipt = meta.get("review_comment_receipt")
@@ -56,13 +114,14 @@ def preview(c, card):
     _, newline, rest = approve.partition("\n")
     comment = "" if after else "검토한 범위에서 차단할 문제는 발견하지 못했습니다." + newline + rest
     has_blockers = bool(_hybrid_blockers(c, card, policy))
+    hold = _hold_options(c, card, digest_data)
     frozen = [card["id"], card["status"], card["head_sha"], meta.get("review_card_id"),
-              meta.get("deferred_finding_ids"), comment, approve, after, CFG["dry_run_approve"],
+              meta.get("deferred_finding_ids"), comment, approve, after, hold, CFG["dry_run_approve"],
               has_blockers]
     return {
         "revision": hashlib.sha256(json.dumps(frozen).encode()).hexdigest(),
-        "comment": comment, "approve": approve, "after_comment": after,
-        "comment_disabled": _paused(c, policy) or has_blockers,
+        "hold": hold, "comment": comment, "approve": approve, "after_comment": after,
+        "comment_disabled": _paused(c, policy) or (has_blockers and not hold),
         "approval_dry_run": bool(CFG["dry_run_approve"]),
         "can_approve": bool(policy.get("approval_allowed") and not settings.is_post_paused(c)
                             and not (after and CFG["dry_run_approve"])),
@@ -85,6 +144,16 @@ def _complete(c, card, pending, review):
                 db.log_event(c, "deferred_row_changed_during_send", card["key"], {"id": finding["id"]})
         receipt = {"id": review["id"], "url": url, "body": pending["body"], "ts": db.now(),
                    "already_approved": pending["already_approved"]}
+        if pending.get("hold_digest_id"):
+            receipt["digest_id"] = pending["hold_digest_id"]
+            src = approver.gate_source_review(c, fresh)
+            restored = approver._revive_review_for_blockers(c, src, fresh["head_sha"], db.now())
+            db.merge_payload(c, fresh["id"], {"pending_review_comment": None, "hold_receipt": receipt})
+            db.gate(c, fresh, "archived", blocked=1, event="review_hold_done",
+                    detail={"digest_id": receipt["digest_id"], "url": url, "restored": restored})
+            if src:
+                db.log_event(c, "review_hold_posted", src["key"], receipt)
+            return {"ok": True, "mode": "hold", "url": url}
         db.merge_payload(c, card["id"], {"review_comment_receipt": receipt, "pending_review_comment": None,
                                          "operator_approve_note": "", "deferred_large_notice": "",
                                          "approved_after_comment": False})
@@ -112,7 +181,7 @@ def _recover(c, card, reset):
 
 def submit(c, card_id, data):
     action = data.get("action")
-    if action not in ("review_comment", "review_approve", "review_check", "review_reset"):
+    if action not in ("review_hold", "review_comment", "review_approve", "review_check", "review_reset"):
         return _error(STALE)
     with approver._approve_lock():
         card = _read(c, card_id)
@@ -126,17 +195,28 @@ def submit(c, card_id, data):
         if not isinstance(raw_note, str):
             return _error("추가 문구는 문자열이어야 합니다.")
         note = approver.sanitize_approve_note(raw_note)
-        if action == "review_comment":
+        holding = action == "review_hold"
+        if not holding and (data.get("confirm_hold") or data.get("body")):
+            return _error(STALE)
+        if holding:
+            body = data.get("body")
+            if (data.get("confirm_hold") is not True or data.get("confirm_approval") or not isinstance(body, str)
+                    or not body.strip() or len(body) > 4000 or "<!--" in body
+                    or comment_digest.redact_secrets(body) != body):
+                return _error("보류 본문을 확인하세요. 1~4,000자이며 HTML 주석이나 비밀정보는 포함할 수 없습니다.")
+            body = body.strip()
+        if action in ("review_comment", "review_hold"):
             if card["status"] != "approve_blocked" or raw_note:
                 return _error(STALE)
             policy = profiles.policy_from_card(card)
             if _paused(c, policy):
                 return _error("코멘트 게시가 비활성화되어 있습니다.")
-            if _hybrid_blockers(c, card, policy):
+            if not holding and _hybrid_blockers(c, card, policy):
                 return _error("미해결 차단 사유가 있어 게시할 수 없습니다. 리뷰 상세를 확인하세요.")
             repo, pr, head = card["repo"], card["pr_number"], card["head_sha"]
             prior = ghclient.my_approved(repo, pr, head)
-            info = ghclient.pr_view(repo, pr, timeout=15)
+            info = (ghclient.pr_states([(repo, pr)]).get((repo, pr)) or {}
+                    if holding else ghclient.pr_view(repo, pr, timeout=15))
             if info.get("state") != "OPEN" or info.get("headRefOid") != head or info.get("isDraft"):
                 return _error("PR이 닫혔거나 초안 또는 다른 커밋으로 바뀌었습니다.")
         else:
@@ -161,7 +241,7 @@ def submit(c, card_id, data):
             if not view:
                 return _error(STALE)
             blockers = _hybrid_blockers(c, fresh, policy)
-            if blockers:
+            if blockers and not holding:
                 if action == "review_approve" and fresh["status"] == "approve_blocked":
                     hold_after_tx = fresh
                 else:
@@ -169,6 +249,10 @@ def submit(c, card_id, data):
             if hold_after_tx is None:
                 if data.get("revision") != view["revision"]:
                     return _error(STALE)
+                if holding:
+                    err = _check_hold(c, fresh, view["hold"], info)
+                    if err:
+                        return _error(err)
                 if action == "review_approve":
                     if data.get("confirm_approval") is not True or not view["can_approve"]:
                         return _error("GitHub 승인 의사를 확인하세요.")
@@ -179,9 +263,11 @@ def submit(c, card_id, data):
                 if view["after_comment"] or view["comment_disabled"]:
                     return _error(STALE)
                 findings = approver._deferred_non_blocking_findings(c, repo, pr, head, _meta(fresh)) \
-                    if profiles.pipeline_of(fresh, policy) == "hybrid" else []
+                    if not holding and profiles.pipeline_of(fresh, policy) == "hybrid" else []
                 pending = {"marker": f"<!-- lookout:review-comment:{uuid.uuid4().hex} -->",
-                           "body": view["comment"], "already_approved": prior,
+                           "body": body if holding else view["comment"],
+                           "hold_digest_id": view["hold"]["digest_id"] if holding else None,
+                           "already_approved": prior,
                            "findings": [{k: row[k] for k in ("id", "card_id", "status", "comment_id", "updated_at")}
                                         for row in findings]}
                 if not db.gate(c, fresh, "review_posting", blocked=1, event="review_comment_started"):

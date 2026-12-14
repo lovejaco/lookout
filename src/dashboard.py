@@ -355,7 +355,7 @@ def build_board():
                 quiet = None      # 그 뒤에 실제로 게시됐으면 사유를 띄우지 않는다
             ev = c.execute(
                 "SELECT id, type, detail FROM events WHERE key=? AND type IN "
-                "('comment_dryrun','comment_posted','comment_dryrun_published','comment_post_recovered') ORDER BY id",
+                "('comment_dryrun','comment_posted','comment_dryrun_published','comment_post_recovered','review_hold_posted') ORDER BY id",
                 (card["key"],),
             ).fetchall()
             last_pub_id = max(
@@ -367,6 +367,8 @@ def build_board():
             for e in ev:
                 if e["type"] == "comment_dryrun" and last_pub_id and int(e["id"]) < last_pub_id:
                     continue
+                if e["type"] == "review_hold_posted":
+                    quiet = None
                 d = json.loads(e["detail"]) if e["detail"] else {}
                 item = {"type": e["type"], "body": d.get("body", ""), "url": d.get("url", "")}
                 u = (item["url"] or "").strip()
@@ -3493,6 +3495,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             with db.connect() as c:
                 item = comment_digest.lookup(c, **{("digest_id" if k0 == "id" else k0): v0})
+                if k0 == "card_id" and item.get("card_status") == "approve_blocked":
+                    gate = c.execute("SELECT * FROM cards WHERE id=? AND kind='approve'", (v0,)).fetchone()
+                    if gate:
+                        item["review_submission"] = review_submission.preview(c, gate, digest_data=item)
             self._send(item.pop("http_status", 200), json.dumps(item, ensure_ascii=False))
         elif path == "/api/relax":
             if not mutation_allowed(self.client_address[0], "1", self.headers.get("Origin", ""),
@@ -3719,7 +3725,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, json.dumps(refresh_poll(data.get("scope", "review"))))
             return
         if self.path == "/api/action":
-            if data.get("action") in ("review_comment", "review_approve", "review_check", "review_reset"):
+            if data.get("action") in ("review_hold", "review_comment", "review_approve", "review_check", "review_reset"):
                 self._send(200, json.dumps(submit_review(data), ensure_ascii=False))
                 return
             self._send(200, json.dumps(do_action_detail(

@@ -2623,6 +2623,7 @@ function openModal(c,focus){
     const ab=c.approve_blockers||[];
     if(ab.length)bodyHtml+=`<div class="msec msec-plain"><div class="tbanner approve-hold"><span class="tbanner-h" style="color:var(--bad,#fb7185)">⛔ 승인 보류</span><span class="tbanner-sep">·</span><span class="tbanner-txt">${esc(ab.map(b=>b==='foreign_blocking_open'&&c.foreign_blocking?`미해결 타 리뷰어 차단 ${c.foreign_blocking}건`:(BLK_LABEL[b]||b)).join(', '))} — 승인을 눌러도 전송 전 재검사에서 보류되고 리뷰 카드로 돌아갑니다.</span></div></div>`;
   }
+  if(c.status==='approve_blocked')bodyHtml+='<div id="holdSlot">'+holdEditor(c)+'</div>';
   if(['approve_blocked','done'].includes(c.status)){
     bodyHtml+=renderDigestHostHtml(c);
   }
@@ -2647,7 +2648,7 @@ function openModal(c,focus){
           <textarea id="apNoteTxt_${Number(c.id)}" rows="5" oninput="updateApprovePreview(${Number(c.id)})" style="width:100%;font-size:12px;line-height:1.45;padding:7px 9px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font-family:inherit;resize:vertical">${esc(draftNote)}</textarea>
         </div>
       </div>`:'';
-      bodyHtml+=`<div class="msec"><div class="lbl">${apLbl} ${reviewActionButton(c)}</div>
+      bodyHtml+=`<div id="gatePassPreview" class="msec" ${c.review_submission?.hold?'hidden':''}><div class="lbl">${apLbl} ${reviewActionButton(c,true)}</div>
         ${optNoteHtml}
         <div class="cmtbox${isLong?'':' open'}" id="apPreviewWrap_${Number(c.id)}">
           <div class="tbody cmt-clip" id="apPreviewBody_${Number(c.id)}">${renderApprovalPreview(cleanAp)}</div>
@@ -2896,7 +2897,7 @@ function openModal(c,focus){
   const pendingCommentFetches=[];
   if(c.comments.length){
     const hasPosted=c.comments.some(cm=>cm.url||cm.type==='comment_posted'||cm.type==='comment_dryrun_published'||cm.type==='comment_post_recovered');
-    const cmtLbl=hasPosted?'게시된 댓글':'게시 예정 댓글';
+    const cmtLbl=c.comments.some(cm=>cm.type==='review_hold_posted')?'게시된 댓글 · 승인 보류':hasPosted?'게시된 댓글':'게시 예정 댓글';
     bodyHtml+=`<div class="msec"><div class="lbl">${cmtLbl}</div>`;
     c.comments.forEach((cm,idx)=>{
       const clean=stripHtmlComments(cm.body||'');
@@ -2935,12 +2936,83 @@ function openModal(c,focus){
   if(document.getElementById('digestPanelHost'))loadDigestPanel(c);
   pendingCommentFetches.forEach(([elId,repo,url])=>loadCommentBody(elId,repo,url));
 }
-function reviewActionButton(c){
+function holdDraft(hold,selected){
+  const issues=hold.issues.filter((_,i)=>selected.includes(i));
+  if(!issues.length)return '';
+  const links=[...new Set(issues.map(it=>it.url).filter(Boolean))];
+  const refs=links.map((url,i)=>'[원 리뷰'+(links.length>1?' '+(i+1):'')+']('+url+')');
+  return [hold.intro,issues.map(it=>'- '+it.title).join('\n'),
+    '머지 전에 위 항목을 확인하고 수정하거나, 현재 동작을 유지해도 되는 근거를 알려주세요.',
+    refs.join(' · ')].filter(Boolean).join('\n\n');
+}
+function updateHoldDraft(box){
+  const hold=window._OPEN_MODAL_CARD.review_submission.hold;
+  const area=document.getElementById('holdBody');
+  if(area.value!==area.defaultValue&&!confirm('직접 편집한 내용을 선택한 쟁점의 초안으로 바꿀까요?')){
+    if(box)box.checked=!box.checked;
+    return;
+  }
+  const selected=Array.from(document.querySelectorAll('#holdIssues input:checked'),el=>Number(el.value));
+  area.value=area.defaultValue=holdDraft(hold,selected);
+  updateHoldCount();
+}
+function updateHoldCount(){
+  const area=document.getElementById('holdBody');
+  document.getElementById('holdCount').textContent=area.value.length+' / 4,000';
+  document.getElementById('holdSend').disabled=!area.value.trim()||area.value.length>4000||
+    !document.querySelector('#holdIssues input:checked')||window._OPEN_MODAL_CARD.review_submission.comment_disabled;
+}
+function holdEditor(c){
+  const plan=c.review_submission,hold=plan?.hold;
+  if(!hold)return '';
+  const draft=holdDraft(hold,hold.issues.map((_,i)=>i));
+  return `<section class="msec hold-editor" id="holdEditor">
+    <div class="lbl"><strong>승인 보류 코멘트</strong><span class="hold-badge">GitHub · COMMENT</span></div>
+    <div class="hold-step">
+      <div class="hold-step-head">
+        <span class="hold-step-title">보류할 쟁점</span>
+        <span class="hold-hint">선택한 항목으로 코멘트 초안을 구성합니다.</span>
+      </div>
+      <div id="holdIssues">${hold.issues.map((it,i)=>`<label class="hold-issue"><input type="checkbox" checked value="${i}" onchange="updateHoldDraft(this)"><span>${esc(it.title)}</span></label>`).join('')}</div>
+    </div>
+    <div class="hold-step hold-draft-step">
+      <div class="hold-draft-head">
+        <label class="hold-step-title" for="holdBody">게시할 코멘트 초안</label>
+        <div class="hold-draft-meta">
+          <button type="button" class="hold-reset-btn" onclick="updateHoldDraft()">초안 다시 만들기</button>
+          <span class="hold-count" id="holdCount">${draft.length} / 4,000</span>
+        </div>
+      </div>
+      <textarea id="holdBody" aria-label="승인 보류 코멘트 본문" rows="8" maxlength="4000" oninput="updateHoldCount()">${esc(draft)}</textarea>
+    </div>
+    <div class="hold-foot">
+      <span class="hold-note${plan.comment_disabled?' is-disabled':''}">${plan.comment_disabled?'게시 중지 또는 모의 실행 설정으로 전송할 수 없습니다.':'기존 승인은 유지됩니다. 게시 후 피드백 완료로 이동합니다.'}</span>
+      <div class="hold-actions">
+        <button type="button" class="hold-pass-btn" aria-expanded="false" onclick="togglePassPreview(this)">기존 LGTM 및 통과 의견 보기</button>
+        <button type="button" id="holdSend" onclick="submitGate(event,${Number(c.id)},'hold')" ${plan.comment_disabled||draft.length>4000?'disabled':''}>승인 보류 코멘트 게시</button>
+      </div>
+    </div>
+  </section>`;
+}
+function togglePassPreview(btn){
+  const pass=document.getElementById('gatePassPreview');
+  pass.hidden=!pass.hidden;
+  btn.setAttribute('aria-expanded',String(!pass.hidden));
+  btn.textContent=pass.hidden?'기존 LGTM 및 통과 의견 보기':'기존 LGTM 및 통과 의견 닫기';
+  if(!pass.hidden)pass.scrollIntoView({block:'nearest'});
+}
+function focusHoldEditor(e,id){
+  e.stopPropagation();
+  if(window._OPEN_MODAL_CARD?.id!==id)openModal(reviewTarget(id));
+  document.getElementById('holdEditor')?.scrollIntoView({block:'start'});
+}
+function reviewActionButton(c,showPass=false){
   const plan=c.review_submission;
   if(c.kind!=='approve')return '';
   if(c.status==='review_posting')return `<button class="csec" onclick="checkReviewPost(event,${Number(c.id)})">게시 결과 확인</button>`;
   if(!plan)return '';
   const id=Number(c.id);
+  if(plan.hold&&!showPass)return `<button type="button" class="csec hold-open" onclick="focusHoldEditor(event,${id})">승인 보류 코멘트 작성</button>`;
   if(plan.after_comment)return `<button class="csec" onclick="submitGate(event,${id},'approve')" ${plan.can_approve?'':'disabled'}>추가로 승인하기</button>`;
   return `<div class="splitbtn approve-split">
     <button class="split-main" onclick="submitGate(event,${id},'approve')" ${plan.can_approve?'':'disabled'}>Approve</button>
@@ -3234,6 +3306,17 @@ async function loadDigestPanel(card){
       setDigestCollapsed(false,false);
       return;
     }
+    if(j.review_submission&&j.review_submission.revision!==card.review_submission?.revision){
+      if(j.review_submission.approve!==card.review_submission?.approve){
+        showToast('게시할 내용이 변경되었습니다. 카드를 다시 열어 확인하세요.',false);
+        return;
+      }
+      const slot=document.getElementById('holdSlot');
+      const pass=document.getElementById('gatePassPreview');
+      card.review_submission=j.review_submission;
+      if(slot)slot.innerHTML=holdEditor(card);
+      if(pass)pass.hidden=Boolean(card.review_submission.hold);
+    }
     renderDigestPanel(card,j);
     if(j.digest&&j.digest.status==='running'){
       window._DIGEST_TIMER=setTimeout(()=>{
@@ -3399,12 +3482,14 @@ function renderDigestPanel(card,data){
       :(canFocusRerevBanner
         ?`<div class="cd-gap-actions" style="border-top:1px solid var(--line);padding-top:7px;margin-top:8px"><span>집중 재리뷰는 대상 쟁점 <b>${focusTotal}건</b>의 코드 경로를 다른 계열의 모델로 추적합니다.</span><button type="button" class="tfocus-btn" style="border-color:rgba(167,139,250,.55);color:#c4b5fd" onclick="startGapLensRereview(event,${Number(card.id)},${Number(d.id||0)},${focusTotal})">🎯 대상 쟁점만 집중 재리뷰 (${focusTotal}건)</button></div>`
         :'');
+    const writeHold=card.review_submission?.hold?.digest_id===d.id&&!reviewed&&!gap.stale
+      ?`<button type="button" class="tfocus-btn" onclick="focusHoldEditor(event,${Number(card.id)})">승인 보류 코멘트 작성 ↑</button>`:'';
     const subLead=rec.summary||'';
     const pgSumHtml=pgInfo.summary
       ?(reviewed&&!pgInfo.cleared_by_digest?`<div style="margin-top:6px;font-size:11.5px;color:var(--muted)"><b>이전 대조 요약 (재검토 전)</b>: ${esc(pgInfo.summary)}</div>`:`<div><b>요약 근거</b>: ${esc(pgInfo.summary)}</div>`)
       :'';
     const decision=glrActive?'':`<div class="cd-gap-decision ${decCls}">${decIcon} 결론: ${esc(rec.label||'')}</div><div class="cd-gap-sub">${esc(subLead)}</div>`;
-    out+=`<div class="cd-gap-sum${glrActive?' is-clean':sumCls}">${decision}${glrResolvedHtml}${pgSumHtml}${pills.length?`<div class="cd-gap-pills">${pills.join('')}</div>`:''}${fFoot}</div>`;
+    out+=`<div class="cd-gap-sum${glrActive?' is-clean':sumCls}">${decision}${glrResolvedHtml}${writeHold}${pgSumHtml}${pills.length?`<div class="cd-gap-pills">${pills.join('')}</div>`:''}${fFoot}</div>`;
   }else if(modeMismatch){
     out+=`<div class="cd-warnbox" style="margin-top:0;margin-bottom:10px"><b>ℹ️ 경량 요약 캐시 표시 중</b> — 이전 리뷰 단계에서 생성된 요약입니다. 우측 상단 <b>✨ 통과 간극 대조</b>를 눌러 PR diff · 원장 · 계약 기준 비교를 실행하세요.</div>`;
   }
@@ -3573,6 +3658,8 @@ function toggleDigestGroups(btn){
 async function startDigestForOpenCard(force){
   const card=window._OPEN_DIGEST_CARD;
   if(!card)return;
+  const draft=document.getElementById('holdBody');
+  if(draft&&draft.value!==draft.defaultValue&&!confirm('다시 대조하면 편집한 승인 보류 문구가 초기화됩니다. 계속할까요?'))return;
   const engSel=document.getElementById('digestEngine');
   const engine=engSel?engSel.value:'';
   try{
@@ -5867,16 +5954,24 @@ async function submitGate(e,id,mode){
   const c=reviewTarget(id),plan=c?.review_submission;
   if(!plan||submittingGates.has(id))return;
   const approve=mode==='approve';
-  let note='';
-  if(approve){
+  const holding=mode==='hold';
+  let note='',body='';
+  if(holding){
+    if(!plan.hold||plan.comment_disabled||!document.querySelector('#holdIssues input:checked'))return;
+    body=document.getElementById('holdBody').value.trim();
+    if(!body||body.length>4000)return;
+    if(!confirm(c.repo+' #'+c.pr+'에 아래 코멘트를 게시할까요? GitHub 승인을 추가하거나 철회하지 않습니다.\n\n'+body))return;
+  }else if(approve){
     if(!plan.can_approve)return;
-    const warning=buildApproveConfirmMsg(c);
+    const warning=(plan.hold?'승인 보류 권장을 무시하고 GitHub 승인을 제출할까요?\n\n':'')+buildApproveConfirmMsg(c);
     if(!confirm(plan.approval_dry_run?'승인 시뮬레이션을 진행할까요?':(warning||'GitHub 승인을 제출할까요? 내 승인으로 머지 조건이 충족될 수 있습니다.')))return;
     if(document.getElementById('apNoteChk_'+id)?.checked)note=document.getElementById('apNoteTxt_'+id)?.value||'';
   }else if(mode!=='comment'||plan.after_comment||plan.comment_disabled)return;
+  if(mode==='comment'&&plan.hold&&!confirm('승인 보류 대신 다음 통과 의견을 게시할까요?\n\n'+plan.comment))return;
   submittingGates.add(id);
   try{
-    const result=await postReviewAction(c,approve?'review_approve':'review_comment',{
+    const result=await postReviewAction(c,holding?'review_hold':approve?'review_approve':'review_comment',{
+      ...(holding?{body,confirm_hold:true}:{}),
       revision:plan.revision,note,confirm_approval:approve});
     if(!result.ok){
       if(approve&&result.held){
@@ -5884,10 +5979,11 @@ async function submitGate(e,id,mode){
         showToast(result.reason?'승인 보류 — '+esc(result.reason)+(result.review_restored?' · 리뷰 카드로 돌아갔습니다':' · 승인 근거 리뷰를 확인할 수 없어 게이트는 승인 대기(보류)에 머뭅니다 — 재 리뷰가 필요합니다'):'승인할 수 없습니다 — 게이트 상태를 확인하세요',false);
         return;
       }
+      if(result.check_post)closeM();
       throw new Error(result.reason||'게시 상태를 확인하세요.');
     }
     closeM();
-    showToast(approve?'승인 요청을 접수했습니다.':'코멘트만 게시했습니다.',false);
+    showToast(holding?'승인 보류 코멘트를 게시했습니다.':approve?'승인 요청을 접수했습니다.':'코멘트만 게시했습니다.',false);
   }catch(err){
     showToast(esc(err.message)+' 카드 상태를 확인하세요.',false);
   }finally{
