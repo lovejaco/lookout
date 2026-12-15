@@ -30,7 +30,26 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import code_citations, config, db, engines, gap_context, ghclient, guidelines, health, prdiff, profiles, relax_review, settings, worktree
+from . import code_citations, config, db, engines, gap_context, ghclient, guidelines, health, prdiff, profiles, settings, worktree
+
+_RO_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+
+
+def _fetch_readonly_diff(repo: str, pr: int, base_sha: str, head_sha: str) -> tuple[str, str]:
+    """Strictly read-only fixed-SHA remote compare diff (zero DB/card/git-cache mutations)."""
+    if _RO_SHA_RE.fullmatch(base_sha or "") and _RO_SHA_RE.fullmatch(head_sha or ""):
+        try:
+            r = ghclient._run(
+                ["api", "-H", "Accept: application/vnd.github.v3.diff", f"repos/{repo}/compare/{base_sha}...{head_sha}"],
+                check=False,
+                timeout=20,
+            )
+            if r.returncode == 0 and r.stdout:
+                return r.stdout, "github_compare_ro"
+        except (ghclient.GhError, OSError, subprocess.TimeoutExpired):
+            pass
+    return "", "diff_unavailable"
+
 
 CFG = config.CFG
 PROMPT_PATH = "guidelines/30-stages/comment-digest.md"
@@ -419,6 +438,10 @@ def _is_card_eligible(card) -> bool:
     return bool(card) and card["kind"] in ("review", "approve") and card["status"] in ELIGIBLE_STATUSES
 
 
+def _is_legacy_pass_gap(pg) -> bool:
+    return not isinstance(pg, dict) or pg.get("version") != PASS_GAP_PROMPT_VERSION
+
+
 def lookup(c, *, card_id: int | None = None, digest_id: int | None = None) -> dict:
     """0-LLM, 0-GitHub-API read of latest comment digest state for a card/PR."""
     if digest_id is not None:
@@ -492,6 +515,8 @@ def lookup(c, *, card_id: int | None = None, digest_id: int | None = None) -> di
     item_mode = ""
     if item and isinstance(item.get("result"), dict):
         item_mode = str(item["result"].get("mode") or "standard")
+        if item_mode == "pass_gap":
+            item["legacy"] = _is_legacy_pass_gap(item["result"].get("pass_gap"))
     mode_mismatch = bool(
         item is not None
         and item["status"] == "ready"
@@ -543,7 +568,7 @@ def bulk_latest_pass_gap_digests(c, pr_keys: set[tuple[str, int]]) -> dict[tuple
             "verdict_counts": dict(pg.get("verdict_counts") or {}),
             "pending_count": pg.get("pending_count", 0),
             "cleared_by_digest": pg.get("cleared_by_digest"),
-            "legacy": pg.get("version") != PASS_GAP_PROMPT_VERSION,
+            "legacy": _is_legacy_pass_gap(pg),
             "focus_count": len(pg["focus_ids"]) if "focus_ids" in pg else None,
             "focus_remaining": pg.get("focus_remaining", 0),
             "external_count": sum(bool(g.get("external_only")) and g.get("gap_verdict") == "needs_check"
@@ -1358,7 +1383,7 @@ def collect_and_prepare(
             cand["timing_vs_review"] = _compute_timing_vs_review(cand, rev_iso)
         ledger_items, ledger_by_id = _collect_ledger_findings(c, repo, pr)
         base_sha = str((info.get("base") or {}).get("sha") or "")
-        raw_diff, diff_source = relax_review._fetch_readonly_diff(repo, pr, base_sha, head_sha)
+        raw_diff, diff_source = _fetch_readonly_diff(repo, pr, base_sha, head_sha)
         diff_available = bool(raw_diff and diff_source != "diff_unavailable")
         diff_text = ""
         diff_manifest = ""
@@ -1495,6 +1520,13 @@ def _contract_text() -> str:
         return ""
 
 
+def _gap_ledger_evidence(collected):
+    # The ranking score is bookkeeping. Keep decisions, rationale and locations
+    # identical in the model input and cache key.
+    return [{k: v for k, v in finding.items() if k != "signal_score"}
+            for finding in collected.get("our_ledger_findings") or []]
+
+
 def compute_input_sha256(
     collected: dict,
     *,
@@ -1541,11 +1573,11 @@ def compute_input_sha256(
             "review_completed_iso": str(collected.get("review_completed_iso") or ""),
             "diff_sha": str(collected.get("diff_sha") or ""),
             "file_context_sha": str(collected.get("file_context_sha") or "none"),
-            "context": collected.get("gap_context", {}),
+            "context": gap_context.evidence_context(collected.get("gap_context")),
             "lens_clearance": collected.get("lens_clearance"),
             "local_blockers": collected.get("local_dryrun_blocking_count"),
             "activity_counts": [collected.get("comments_total"), collected.get("reviews_total")],
-            "ledger_sha": hashlib.sha256(json.dumps(collected.get("our_ledger_findings") or [], sort_keys=True).encode("utf-8")).hexdigest()[:16],
+            "ledger_sha": hashlib.sha256(json.dumps(_gap_ledger_evidence(collected), sort_keys=True).encode("utf-8")).hexdigest()[:16],
         })
     return hashlib.sha256(json.dumps(key_obj, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
@@ -1583,8 +1615,8 @@ def _build_prompt(collected: dict) -> str:
     }
     if mode == "pass_gap":
         llm_payload["review_completed_at"] = str(collected.get("review_completed_iso") or "")
-        llm_payload["our_ledger_findings"] = list(collected.get("our_ledger_findings") or [])
-        llm_payload["gap_context"] = collected.get("gap_context", {})
+        llm_payload["our_ledger_findings"] = _gap_ledger_evidence(collected)
+        llm_payload["gap_context"] = gap_context.evidence_context(collected.get("gap_context"))
     safe_json = _escape_untrusted_tags(json.dumps(llm_payload, ensure_ascii=False, indent=2))
     values = {"__TIMELINE_JSON__": safe_json}
     if mode == "pass_gap":

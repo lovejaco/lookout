@@ -323,9 +323,6 @@ def build_board():
                     "demoted_from": detail.get("demoted_from") or "",
                     "demote_category": detail.get("demote_category") or "",
                     "demote_reason": detail.get("demote_reason") or "",
-                    "signal_score": detail.get("signal_score"),
-                    "suppressed_reason": detail.get("suppressed_reason") or "",
-                    "rejected_reason": detail.get("rejected_reason") or "",
                     "comment_id": f["comment_id"],
                     "foreign_comment_url": detail.get("foreign_comment_url") or "",
                     "foreign_reviewer": detail.get("foreign_reviewer") or "",
@@ -355,7 +352,7 @@ def build_board():
                 quiet = None      # 그 뒤에 실제로 게시됐으면 사유를 띄우지 않는다
             ev = c.execute(
                 "SELECT id, type, detail FROM events WHERE key=? AND type IN "
-                "('comment_dryrun','comment_posted','comment_dryrun_published','comment_post_recovered','review_hold_posted') ORDER BY id",
+                "('comment_dryrun','comment_posted','comment_dryrun_published','comment_post_recovered') ORDER BY id",
                 (card["key"],),
             ).fetchall()
             last_pub_id = max(
@@ -367,8 +364,6 @@ def build_board():
             for e in ev:
                 if e["type"] == "comment_dryrun" and last_pub_id and int(e["id"]) < last_pub_id:
                     continue
-                if e["type"] == "review_hold_posted":
-                    quiet = None
                 d = json.loads(e["detail"]) if e["detail"] else {}
                 item = {"type": e["type"], "body": d.get("body", ""), "url": d.get("url", "")}
                 u = (item["url"] or "").strip()
@@ -386,7 +381,11 @@ def build_board():
             comment_done = bool(receipt and not meta.get("approved_after_comment"))
             if card["kind"] == "approve":
                 if card["status"] == "approve_blocked" or (card["status"] == "done" and comment_done):
-                    submission = review_submission.preview(c, card)
+                    try:
+                        submission = review_submission.preview(c, card)
+                    except Exception as exc:  # noqa: BLE001 - tolerate minimal test schemas
+                        LOG.warning("review_submission.preview failed (%s)", type(exc).__name__)
+                        submission = None
                 if card["status"] == "done":
                     aev = c.execute(
                         "SELECT detail FROM events WHERE key=? AND type IN ('approve_done','approve_dryrun') ORDER BY id DESC LIMIT 1",
@@ -1885,6 +1884,7 @@ def build_settings():
         "last_poll": last_poll,
         "polling": bool(poll_started > 0 and (now_ts - poll_started) < 180),
         "server_ts": now_ts,
+        "effective": overrides,
         "overrides": overrides,
         "defaults": defaults,
         "sources": sources,
@@ -2824,7 +2824,7 @@ def refresh_poll(scope: str = "review"):
     try:
         tick.run_fast_once(include_poll=False, include_monitor=True, include_health=False, blocking=False)
     except Exception:  # noqa: BLE001
-        pass
+        LOG.exception("refresh_poll fast loop failed")
     with db.connect() as c:
         after = len(db.cards_in(c, ["triage"], kind="review"))
     return {"added": max(0, after - before), "total": after}
@@ -3490,10 +3490,6 @@ class Handler(BaseHTTPRequestHandler):
                 return
             with db.connect() as c:
                 item = comment_digest.lookup(c, **{("digest_id" if k0 == "id" else k0): v0})
-                if k0 == "card_id" and item.get("card_status") == "approve_blocked":
-                    gate = c.execute("SELECT * FROM cards WHERE id=? AND kind='approve'", (v0,)).fetchone()
-                    if gate:
-                        item["review_submission"] = review_submission.preview(c, gate, digest_data=item)
             self._send(item.pop("http_status", 200), json.dumps(item, ensure_ascii=False))
         elif path == "/api/relax":
             if not mutation_allowed(self.client_address[0], "1", self.headers.get("Origin", ""),
@@ -3720,7 +3716,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, json.dumps(refresh_poll(data.get("scope", "review"))))
             return
         if self.path == "/api/action":
-            if data.get("action") in ("review_hold", "review_comment", "review_approve", "review_check", "review_reset"):
+            if data.get("action") in ("review_comment", "review_approve", "review_check", "review_reset"):
                 self._send(200, json.dumps(submit_review(data), ensure_ascii=False))
                 return
             self._send(200, json.dumps(do_action_detail(
@@ -3745,6 +3741,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
         elif self.path == "/api/settings":
             ok = do_settings(data)
+            self._send(200 if ok else 400, json.dumps({"ok": ok, **(build_settings() if ok else {"error": "invalid_request"})}, ensure_ascii=False))
+            return
         elif self.path == "/api/ui-settings":
             saved = do_ui_settings(data)
             if saved is None:
@@ -4121,11 +4119,11 @@ def _fast_sync_once():
     try:
         config.reload_if_changed()
     except Exception:  # noqa: BLE001
-        pass
+        LOG.exception("fast_sync config reload failed")
     try:
         tick.run_fast_once(include_poll=True, include_monitor=True, blocking=False)
     except Exception:  # noqa: BLE001
-        pass
+        LOG.exception("fast_sync loop failed")
     try:
         with db.connect() as c:
             diagnostic.recover_orphans(c)
@@ -4135,10 +4133,12 @@ def _fast_sync_once():
         if tick.has_pending_slow_work() and not tick.is_slow_busy():
             kick_tick("slow")
     except Exception:  # noqa: BLE001
-        pass
+        LOG.exception("fast_sync orphan recovery failed")
 
 
 def _start_fast_sync_loop(stop_event: threading.Event | None = None):
+    if not CFG.get("fast_sync_enabled", True):
+        return None
     interval = max(5, int(CFG.get("fast_sync_interval_seconds", 30)))
     ev = stop_event or threading.Event()
 
@@ -4154,14 +4154,16 @@ def _start_fast_sync_loop(stop_event: threading.Event | None = None):
     return t
 
 
-def main():
+def main(*, start_fast_sync: bool | None = None):
     db.init()
-    with db.connect() as c:
-        diagnostic.recover_orphans(c)
-        comment_digest.recover_orphans(c)
-        relax_review.recover_orphans(c)
-        finding_review.recover_orphans(c)
-    _start_fast_sync_loop()
+    run_fast_sync = bool(CFG.get("fast_sync_enabled", True)) if start_fast_sync is None else bool(start_fast_sync)
+    if run_fast_sync:
+        with db.connect() as c:
+            diagnostic.recover_orphans(c)
+            comment_digest.recover_orphans(c)
+            relax_review.recover_orphans(c)
+            finding_review.recover_orphans(c)
+        _start_fast_sync_loop()
     server = ThreadingHTTPServer((DASHBOARD_HOST, PORT), Handler)
     print(f"[dashboard] http://{DASHBOARD_HOST}:{PORT}")
     server.serve_forever()

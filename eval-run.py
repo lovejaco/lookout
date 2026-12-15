@@ -19,10 +19,14 @@ Security boundary:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
+import fcntl
 import json
 import os
+import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -37,6 +41,12 @@ if HOME not in sys.path:
     sys.path.insert(0, HOME)
 
 from src import eval_metrics  # noqa: E402
+
+MAX_REPEATS = 5
+DEFAULT_CASE_TIMEOUT_SEC = 1800
+GH_TIMEOUT_SEC = 30
+_TARGET_NAME_RE = re.compile(r"[A-Za-z0-9._-]+")
+_WORKING_TREE_REFS = (".", "WORKING_TREE", "WORKTREE")
 
 
 class WriteViolation(AssertionError):
@@ -55,6 +65,21 @@ def _default_live_db() -> str:
     if os.path.isfile(home_db):
         return home_db
     return local_db
+
+
+def _resolve_live_db(arg_db: str) -> tuple[str, bool]:
+    if arg_db:
+        return os.path.abspath(os.path.expanduser(arg_db)), False
+    local_db = os.path.abspath(os.path.join(HOME, "db", "kanban.sqlite"))
+    chosen = os.path.abspath(os.path.expanduser(_default_live_db()))
+    return chosen, (os.path.realpath(chosen) != os.path.realpath(local_db))
+
+
+def _notify_db_source(db_path: str, *, used_fallback: bool, always_stderr: bool = False) -> None:
+    if used_fallback:
+        print(f"체크아웃 DB가 없어 기본 경로를 읽습니다: {db_path}", file=sys.stderr)
+    elif always_stderr:
+        print(f"읽은 DB: {db_path}", file=sys.stderr)
 
 
 def _ensure_dir(path: Path) -> Path:
@@ -92,6 +117,9 @@ def _parse_target_spec(spec: str, default_pipeline: str) -> dict[str, str]:
     rest = rest.strip()
     if not name or not rest:
         raise SystemExit(f"--target 이름 또는 ref가 비어 있습니다: {spec}")
+    # The name becomes part of temp-dir and run-file paths.
+    if not _TARGET_NAME_RE.fullmatch(name) or name in (".", ".."):
+        raise SystemExit(f"--target 이름에는 영문·숫자·`.`·`_`·`-`만 쓸 수 있습니다: {name}")
     pipeline = default_pipeline
     git_ref = rest
     if ":" in rest:
@@ -99,19 +127,15 @@ def _parse_target_spec(spec: str, default_pipeline: str) -> dict[str, str]:
         if pipe_part in ("legacy", "hybrid"):
             git_ref = ref_part.strip()
             pipeline = pipe_part.strip()
+    if git_ref in _WORKING_TREE_REFS:
+        # The working tree would run with the operator's config.json, custom guidelines and LKG.
+        raise SystemExit(f"작업 트리(`{git_ref}`)는 대상으로 쓸 수 없습니다. 변경을 커밋한 뒤 커밋 ref로 지정하세요.")
     return {"name": name, "git_ref": git_ref, "pipeline": pipeline}
 
 
 def _git_rev_parse(ref: str) -> str:
-    if ref in (".", "WORKING_TREE", "WORKTREE"):
-        proc = subprocess.run(
-            ["git", "-C", HOME, "rev-parse", "HEAD"],
-            capture_output=True, text=True,
-        )
-        sha = proc.stdout.strip() if proc.returncode == 0 else "working-tree"
-        return f"{sha}-dirty"
     proc = subprocess.run(
-        ["git", "-C", HOME, "rev-parse", ref],
+        ["git", "-C", HOME, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"],
         capture_output=True, text=True,
     )
     if proc.returncode != 0:
@@ -123,8 +147,13 @@ def _git_rev_parse(ref: str) -> str:
 
 
 def cmd_telemetry(args: argparse.Namespace) -> int:
-    db_path = args.db or _default_live_db()
+    db_path, used_fallback = _resolve_live_db(args.db)
     data = eval_metrics.compute_live_telemetry(db_path, days=args.days)
+    _notify_db_source(
+        data["db_path"],
+        used_fallback=used_fallback,
+        always_stderr=bool(args.json and not args.out),
+    )
     out_text = (
         json.dumps(data, ensure_ascii=False, indent=2)
         if args.json
@@ -134,7 +163,7 @@ def cmd_telemetry(args: argparse.Namespace) -> int:
         out_p = Path(os.path.expanduser(args.out))
         _ensure_dir(out_p.parent)
         out_p.write_text(out_text + "\n", encoding="utf-8")
-        print(f"텔레메트리 저장 완료: {out_p}")
+        print(f"텔레메트리 저장 완료: {out_p} (DB: {data['db_path']})")
     else:
         print(out_text)
     return 0
@@ -144,14 +173,15 @@ def cmd_telemetry(args: argparse.Namespace) -> int:
 
 
 def cmd_init_dataset(args: argparse.Namespace) -> int:
-    db_path = args.db or _default_live_db()
+    db_path, used_fallback = _resolve_live_db(args.db)
     suite = args.suite or "core-v1"
     out_path = Path(os.path.expanduser(args.out)) if args.out else (_eval_root() / "datasets" / f"{suite}.json")
     if out_path.exists() and not args.force:
         raise SystemExit(f"이미 데이터셋이 존재합니다: {out_path} (덮어쓰려면 --force 사용)")
     ds = eval_metrics.build_dataset_draft(db_path, suite_name=suite, per_category=args.per_category)
+    _notify_db_source(ds["source_db"], used_fallback=used_fallback)
     _write_json(out_path, ds)
-    print(f"로컬 데이터셋 초안 생성 완료: {out_path} (총 {len(ds['cases'])}건)")
+    print(f"로컬 데이터셋 초안 생성 완료: {out_path} (총 {len(ds['cases'])}건 · DB: {ds['source_db']})")
     for c in ds["cases"]:
         mc = len(c["rubric"]["must_catch"])
         mnb = len(c["rubric"]["must_not_block"])
@@ -231,12 +261,8 @@ def _run_isolated_case_worker(args: argparse.Namespace) -> int:
         config.CFG["worktree_dir"] = os.path.join(scratch_dir, "worktrees")
         config.CFG["reviews_dir"] = os.path.join(scratch_dir, "reviews")
         if args.share_repo_cache:
-            for cand in (os.path.join(HOME, "repos"), os.path.expanduser("~/hermes-pr/repos")):
-                if os.path.isdir(cand):
-                    config.CFG["repo_cache_dir"] = cand
-                    break
-            else:
-                config.CFG["repo_cache_dir"] = os.path.join(scratch_dir, "repos")
+            # Shared only between eval runs (serialized by the run lock), never the live cache.
+            config.CFG["repo_cache_dir"] = str(_eval_root() / "cache" / "repos")
         else:
             config.CFG["repo_cache_dir"] = os.path.join(scratch_dir, "repos")
 
@@ -271,6 +297,7 @@ def _run_isolated_case_worker(args: argparse.Namespace) -> int:
 
         ghclient.pr_comment = _blocked
         ghclient.pr_approve = _blocked
+        ghclient.pr_review_comment = _blocked
         notify.send = lambda *_a, **_k: None
 
         # Count LLM invocations and record actual models used across both origin/main and fork/dev
@@ -280,7 +307,7 @@ def _run_isolated_case_worker(args: argparse.Namespace) -> int:
         def _counting_run(*a: Any, **kw: Any) -> Any:
             llm_call_counter["n"] += 1
             eng_arg = kw.get("engine") or (a[1] if len(a) > 1 else config.CFG.get("default_review_engine"))
-            mod_arg = kw.get("model") or args.model or ""
+            mod_arg = kw.get("model") or ""
             if args.model and args.engine and eng_arg == args.engine:
                 kw["model"] = args.model
                 mod_arg = args.model
@@ -324,9 +351,9 @@ def _run_isolated_case_worker(args: argparse.Namespace) -> int:
                         "api", f"repos/{repo}/pulls/{pr}",
                         "-q", "{updated_at, comments, review_comments}",
                     ],
-                    capture_output=True, text=True, env=config.subprocess_env(),
+                    capture_output=True, text=True, env=config.subprocess_env(), timeout=GH_TIMEOUT_SEC,
                 )
-            except OSError:
+            except (OSError, subprocess.SubprocessError):
                 return {}
             if proc.returncode != 0 or not proc.stdout.strip():
                 return {}
@@ -351,11 +378,11 @@ def _run_isolated_case_worker(args: argparse.Namespace) -> int:
             try:
                 p_base = subprocess.run(
                     [config.resolve_bin(config.CFG["gh_bin"]), "api", f"repos/{repo}/pulls/{pr}", "-q", ".base.sha"],
-                    capture_output=True, text=True, env=config.subprocess_env(),
+                    capture_output=True, text=True, env=config.subprocess_env(), timeout=GH_TIMEOUT_SEC,
                 )
                 if p_base.returncode == 0 and _is_sha(p_base.stdout.strip()):
                     base_sha = p_base.stdout.strip()
-            except OSError:
+            except (OSError, subprocess.SubprocessError):
                 pass
         if not base_sha and isinstance(pr_info, dict):
             base_sha = str(pr_info.get("baseRefName") or "")
@@ -373,7 +400,9 @@ def _run_isolated_case_worker(args: argparse.Namespace) -> int:
                     "state": "OPEN",
                     "isDraft": False,
                     "headRefOid": active_head["sha"] or info.get("headRefOid") or "",
+                    # Cold-start replay has no historical approval snapshot.
                     "reviews": [],
+                    "reviewDecision": "",
                     "mergeable": "MERGEABLE",
                 }
             return info
@@ -447,7 +476,7 @@ def _run_isolated_case_worker(args: argparse.Namespace) -> int:
                 payload["replay_engine"] = args.engine
                 payload["review_mode"] = "single"
             if hasattr(ghclient, "approval_state_from_pr_view") and isinstance(pr_info, dict):
-                payload["approval_state"] = ghclient.approval_state_from_pr_view(pr_info)
+                payload["approval_state"] = ghclient.approval_state_from_pr_view(_pinned_pr_view(repo, pr))
 
             with db.connect() as c:
                 last_card_id = db.upsert_card(
@@ -475,7 +504,8 @@ def _run_isolated_case_worker(args: argparse.Namespace) -> int:
 
         after_fp = _pr_fp()
         if before_fp and after_fp and before_fp != after_fp:
-            raise WriteViolation(f"PR externally modified during eval: before={before_fp} after={after_fp}")
+            # Writes are already stubbed above; a change here usually comes from people or the live bot.
+            result["external_change"] = {"before": before_fp, "after": after_fp}
 
         # Extract normalized findings & draft comments from scratch DB
         with db.connect() as c:
@@ -495,9 +525,6 @@ def _run_isolated_case_worker(args: argparse.Namespace) -> int:
                 bl = str(f["blocking_level"] or "blocking") if "blocking_level" in keys else "blocking"
                 st = str(f["status"] or "")
                 body_obj = eval_metrics._safe_json_loads(f["body"], {})
-                cits = body_obj.get("code_citations") or []
-                v_cit = sum(1 for x in cits if isinstance(x, dict) and x.get("verified"))
-                r_cit = int(body_obj.get("rejected_citation_count") or 0)
                 norm_findings.append({
                     "fp": str(f["fp"] or ""),
                     "title": str(f["title"] or ""),
@@ -508,9 +535,7 @@ def _run_isolated_case_worker(args: argparse.Namespace) -> int:
                     "status": st,
                     "blocking_level": bl,
                     "problem": str(body_obj.get("problem") or body_obj.get("summary") or ""),
-                    "suggestion": str(body_obj.get("suggestion") or ""),
-                    "verified_citations": v_cit,
-                    "rejected_citations": r_cit,
+                    "suggestion": str(body_obj.get("fix") or body_obj.get("suggestion") or ""),
                 })
                 if st == "rejected":
                     rej_cnt += 1
@@ -558,6 +583,64 @@ def _run_isolated_case_worker(args: argparse.Namespace) -> int:
 # ── Subcommand: run (Track B Orchestrator) ────────────────────────────────────
 
 
+@contextlib.contextmanager
+def _exclusive_run():
+    """Allow one eval run at a time; turn SIGTERM/SIGHUP into SystemExit so cleanup runs."""
+    lock_path = _ensure_dir(_eval_root()) / "run.lock"
+    with open(lock_path, "a", encoding="utf-8") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit(f"다른 평가 실행이 진행 중입니다 (잠금: {lock_path}).") from None
+
+        def _exit(signum: int, _frame: Any) -> None:
+            raise SystemExit(128 + signum)
+
+        saved = {sig: signal.signal(sig, _exit) for sig in (signal.SIGTERM, signal.SIGHUP)}
+        try:
+            yield
+        finally:
+            for sig, handler in saved.items():
+                signal.signal(sig, handler)
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    """Stop the worker and everything it started (LLM CLIs share its process group)."""
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        proc.wait()
+        return
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    proc.wait()
+
+
+def _run_case_worker(cmd: list[str], *, timeout: int, capture: bool) -> int | None:
+    """Run one case worker in its own session. Returns None on timeout."""
+    pipe = subprocess.PIPE if capture else None
+    with subprocess.Popen(cmd, text=True, stdout=pipe, stderr=pipe, start_new_session=True) as proc:
+        try:
+            proc.communicate(timeout=timeout)
+            return proc.returncode
+        except subprocess.TimeoutExpired:
+            return None
+        finally:
+            _kill_group(proc)
+
+
+def _require_single_pass(cases: list[dict], repeats: int) -> None:
+    # Blind slots and audit keys identify a case, not an individual pass.
+    if repeats != 1 or len({str(case["case_id"]) for case in cases}) != len(cases):
+        raise SystemExit("--blind와 --audits는 반복 없이 각 case_id를 한 번만 실행한 결과에 사용할 수 있습니다.")
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     ds_path = _resolve_dataset_path(args.suite)
     dataset = _read_json(ds_path)
@@ -570,8 +653,18 @@ def cmd_run(args: argparse.Namespace) -> int:
         cases = cases[: args.limit]
     if not cases:
         raise SystemExit("실행할 케이스가 없습니다.")
+    if args.model and not args.engine:
+        raise SystemExit("--model은 --engine과 함께 지정해야 적용됩니다.")
+    if not 1 <= args.repeats <= MAX_REPEATS:
+        raise SystemExit(f"--repeats는 1~{MAX_REPEATS} 사이여야 합니다.")
+    if args.blind:
+        _require_single_pass(cases, args.repeats)
+    if args.case_timeout <= 0:
+        raise SystemExit("--case-timeout은 1초 이상이어야 합니다.")
 
     targets = [_parse_target_spec(spec, args.pipeline) for spec in args.target]
+    if args.blind and (len(targets) != 2 or targets[0]["name"] == targets[1]["name"]):
+        raise SystemExit("--blind에는 서로 다른 이름의 대상 두 개가 필요합니다.")
     batch_id = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
 
     print(f"=== Eval Plan ({batch_id}) ===")
@@ -580,7 +673,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     for t in targets:
         sha = _git_rev_parse(t["git_ref"])
         t["git_sha"] = sha
-        print(f"Target  : {t['name']} -> ref={t['git_ref']} ({sha[:12]}) pipeline={t['pipeline']}")
+        if not args.blind:
+            print(f"Target  : {t['name']} -> ref={t['git_ref']} ({sha[:12]}) pipeline={t['pipeline']}")
 
     if args.dry_plan:
         print("\n[dry-plan] 실행 대상 케이스:")
@@ -588,33 +682,52 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(f"  - {c['case_id']} ({c['repo']}#{c['pr_number']} @{c['head_sha'][:10]}, heads={len(c.get('replay_heads') or [1])})")
         return 0
 
+    with _exclusive_run():
+        return _execute_runs(args, dataset, ds_path, cases, targets, batch_id)
+
+
+def _execute_runs(
+    args: argparse.Namespace,
+    dataset: dict[str, Any],
+    ds_path: Path,
+    cases: list[dict[str, Any]],
+    targets: list[dict[str, str]],
+    batch_id: str,
+) -> int:
     runs_dir = _ensure_dir(Path(os.path.expanduser(args.out_dir)) if args.out_dir else (_eval_root() / "runs"))
     reports_dir = _ensure_dir(_eval_root() / "reports")
     saved_runs: list[tuple[Path, dict[str, Any]]] = []
 
     for t in targets:
         run_id = f"{batch_id}__{t['name']}"
-        is_working = t["git_ref"] in (".", "WORKING_TREE", "WORKTREE")
         tmp_wt: str | None = None
-        target_dir = HOME
         try:
-            if not is_working:
-                tmp_root = _ensure_dir(_eval_root() / "tmp_wt")
-                tmp_wt = tempfile.mkdtemp(prefix=f"{t['name']}_", dir=str(tmp_root))
-                subprocess.run(
-                    ["git", "-C", HOME, "worktree", "add", "--detach", "--force", tmp_wt, t["git_ref"]],
-                    check=True, capture_output=True, text=True,
-                )
-                # Copy host config.json into detached worktree so `src.config.load()` succeeds on import
-                host_cfg = os.path.join(HOME, "config.json")
-                if os.path.isfile(host_cfg) and not os.path.exists(os.path.join(tmp_wt, "config.json")):
-                    shutil.copy2(host_cfg, os.path.join(tmp_wt, "config.json"))
-                target_dir = tmp_wt
+            tmp_root = _ensure_dir(_eval_root() / "tmp_wt")
+            tmp_wt = tempfile.mkdtemp(prefix=f"{t['name']}_", dir=str(tmp_root))
+            subprocess.run(
+                ["git", "-C", HOME, "worktree", "add", "--detach", "--force", tmp_wt, t["git_sha"]],
+                check=True, capture_output=True, text=True,
+            )
+            # Start with the target's defaults. Do not copy credentials or webhook settings.
+            target_config = Path(tmp_wt) / "config.json"
+            if not target_config.exists():
+                cfg = _read_json(Path(tmp_wt) / "config.example.json")
+                host_config = Path(HOME) / "config.json"
+                if host_config.is_file():
+                    host = _read_json(host_config)
+                    for key in ("gh_bin", "claude_bin", "codex_bin", "agy_bin",
+                                "claude_timeout", "codex_timeout", "agy_timeout"):
+                        if key in host:
+                            cfg[key] = host[key]
+                cfg.update(dry_run_comments=True, dry_run_approve=True, notify_enabled=False)
+                _write_json(target_config, cfg)
+            target_dir = tmp_wt
 
             case_results: list[dict[str, Any]] = []
             for rep in range(1, args.repeats + 1):
                 for idx, c in enumerate(cases, 1):
-                    print(f"[{t['name']}] (rep {rep}/{args.repeats}, {idx}/{len(cases)}) {c['case_id']} ...", flush=True)
+                    if not args.blind:
+                        print(f"[{t['name']}] (rep {rep}/{args.repeats}, {idx}/{len(cases)}) {c['case_id']} ...", flush=True)
                     with tempfile.TemporaryDirectory(prefix="lookout_eval_case_") as sdir:
                         c_in = Path(sdir) / "case.json"
                         c_out = Path(sdir) / "result.json"
@@ -639,8 +752,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                         if args.share_repo_cache:
                             cmd.append("--share-repo-cache")
 
-                        proc = subprocess.run(cmd, text=True)
-                        if c_out.is_file():
+                        rc = _run_case_worker(cmd, timeout=args.case_timeout, capture=args.blind)
+                        if rc is not None and c_out.is_file():
                             cres = _read_json(c_out)
                         else:
                             cres = {
@@ -650,17 +763,21 @@ def cmd_run(args: argparse.Namespace) -> int:
                                 "category": c.get("category") or "unknown",
                                 "head_sha": c.get("head_sha") or "",
                                 "pass_index": rep,
-                                "status": "error",
-                                "error": f"worker exited with code {proc.returncode} without writing result",
+                                "status": "timeout" if rc is None else "error",
+                                "error": (
+                                    f"case timed out after {args.case_timeout}s" if rc is None
+                                    else f"worker exited with code {rc} without writing result"
+                                ),
                                 "findings": [],
                             }
                         case_results.append(cres)
-                        print(
-                            f"    -> status={cres.get('status')} gate={cres.get('actual_gate')} "
-                            f"blk={cres.get('posted_blocking_count', 0)} calls={cres.get('llm_calls', 0)} "
-                            f"dur={cres.get('duration_sec', 0)}s",
-                            flush=True,
-                        )
+                        if not args.blind:
+                            print(
+                                f"    -> status={cres.get('status')} gate={cres.get('actual_gate')} "
+                                f"blk={cres.get('posted_blocking_count', 0)} calls={cres.get('llm_calls', 0)} "
+                                f"dur={cres.get('duration_sec', 0)}s",
+                                flush=True,
+                            )
                         if cres.get("status") == "write_violation":
                             raise SystemExit(f"치명적 오류: GitHub 쓰기 차단 위반 감지 ({cres.get('error')})")
 
@@ -683,11 +800,16 @@ def cmd_run(args: argparse.Namespace) -> int:
             out_file = runs_dir / f"{run_id}.json"
             _write_json(out_file, run_obj)
             saved_runs.append((out_file, run_obj))
-            print(f"[{t['name']}] 원시 실행 결과 저장: {out_file}")
+            if not args.blind:
+                print(f"[{t['name']}] 원시 실행 결과 저장: {out_file}")
         finally:
             if tmp_wt and os.path.isdir(tmp_wt):
                 subprocess.run(["git", "-C", HOME, "worktree", "remove", "--force", tmp_wt], capture_output=True)
                 shutil.rmtree(tmp_wt, ignore_errors=True)
+
+    if args.blind:
+        _write_blind(reports_dir / f"{batch_id}__blind", [run for _, run in saved_runs], dataset)
+        return 0
 
     # Auto-score when 2 targets ran
     if len(saved_runs) == 2:
@@ -698,12 +820,6 @@ def cmd_run(args: argparse.Namespace) -> int:
         rep_path.write_text(md + "\n", encoding="utf-8")
         print(f"\n비교 성적표 저장: {rep_path}\n")
         print(md)
-        if args.blind:
-            pkt, kmap, bmd = eval_metrics.build_blind_comparison(saved_runs[0][1], saved_runs[1][1], dataset)
-            _write_json(reports_dir / f"{batch_id}__blind.json", pkt)
-            _write_json(reports_dir / f"{batch_id}__blind.keymap.json", kmap)
-            (reports_dir / f"{batch_id}__blind.md").write_text(bmd + "\n", encoding="utf-8")
-            print(f"\n블라인드 검수 시트 저장: {reports_dir / f'{batch_id}__blind.md'}")
 
     return 0
 
@@ -711,39 +827,65 @@ def cmd_run(args: argparse.Namespace) -> int:
 # ── Subcommand: score / rescore ───────────────────────────────────────────────
 
 
+def _write_blind(stem: Path, runs: list[dict], dataset: dict, *, diff_only: bool = True) -> None:
+    import hashlib
+
+    # Keep the decoder outside the directory handed to reviewers.
+    key_dir = _eval_root() / "keys"
+    if stem.parent.resolve().is_relative_to(key_dir.resolve()):
+        raise SystemExit("검수 시트는 .eval/keys와 분리된 전용 폴더에 저장하세요.")
+    digest = hashlib.sha256(str(stem.resolve()).encode()).hexdigest()[:12]
+    key_path = key_dir / f"{stem.name}-{digest}.keymap.json"
+    packet, key, markdown = eval_metrics.build_blind_comparison(*runs, dataset, diff_only=diff_only)
+    _write_json(key_path, key)
+    _write_json(Path(f"{stem}.json"), packet)
+    Path(f"{stem}.md").write_text(markdown + "\n", encoding="utf-8")
+    print(f"블라인드 검수 시트 생성: {stem}.md (키맵: {key_path})")
+
+
+def _audits_for_run(audits: dict, run: dict) -> dict | None:
+    if "human_audits_a" not in audits and "human_audits_b" not in audits:
+        return audits
+    # Older unblind results only recorded target names.
+    by_id = bool(audits.get("run_id_a") or audits.get("run_id_b"))
+    field = "run_id" if by_id else "target"
+    value = run.get("run_id" if by_id else "target_name")
+    matches = [side for side in ("a", "b") if value and audits.get(f"{field}_{side}") == value]
+    if len(matches) > 1:
+        raise SystemExit(f"검수 결과의 대상이 중복됩니다: {value}")
+    return audits[f"human_audits_{matches[0]}"] if matches else None
+
+
 def cmd_score(args: argparse.Namespace) -> int:
     dataset = _read_json(_resolve_dataset_path(args.suite))
     runs = [_read_json(Path(os.path.expanduser(p))) for p in args.runs]
-    audits = _read_json(Path(os.path.expanduser(args.audits))) if args.audits else None
+    if args.blind or args.audits:
+        for run in runs:
+            _require_single_pass(run.get("cases") or [], run.get("repeats", 1))
+    if args.blind:
+        if len(runs) != 2 or args.out or args.audits:
+            raise SystemExit("--blind는 두 실행에만 사용하며 --out, --audits와 함께 사용할 수 없습니다.")
+        _write_blind(Path(args.blind).expanduser(), runs, dataset, diff_only=not args.all_cases)
+        return 0
 
+    audits = _read_json(Path(os.path.expanduser(args.audits))) if args.audits else {}
+    labels = [_audits_for_run(audits, run) for run in runs]
+    if all(label is None for label in labels):
+        raise SystemExit("검수 라벨과 일치하는 실행이 없습니다.")
+    scores = [
+        eval_metrics.score_run(run, dataset, metric_version=args.metric_version, human_audits=audit)
+        for run, audit in zip(runs, labels)
+    ]
     if len(runs) == 1:
-        sc = eval_metrics.score_run(runs[0], dataset, metric_version=args.metric_version, human_audits=audits)
-        out_txt = json.dumps(sc, ensure_ascii=False, indent=2)
+        out_txt = json.dumps(scores[0], ensure_ascii=False, indent=2)
     elif len(runs) == 2:
-        aud_a = audits.get("human_audits_a") if isinstance(audits, dict) and "human_audits_a" in audits else audits
-        aud_b = audits.get("human_audits_b") if isinstance(audits, dict) and "human_audits_b" in audits else audits
-        sa = eval_metrics.score_run(runs[0], dataset, metric_version=args.metric_version, human_audits=aud_a)
-        sb = eval_metrics.score_run(runs[1], dataset, metric_version=args.metric_version, human_audits=aud_b)
+        sa, sb = scores
         out_txt = (
             json.dumps({"target_a": sa, "target_b": sb}, ensure_ascii=False, indent=2)
             if args.json
             else eval_metrics.format_score_comparison_markdown(sa, sb)
         )
-        if args.blind:
-            pkt, kmap, bmd = eval_metrics.build_blind_comparison(
-                runs[0], runs[1], dataset, diff_only=not args.all_cases,
-            )
-            stem = Path(args.blind).expanduser()
-            _write_json(stem.with_suffix(".json"), pkt)
-            _write_json(stem.with_suffix(".keymap.json"), kmap)
-            stem.with_suffix(".md").write_text(bmd + "\n", encoding="utf-8")
-            print(f"블라인드 검수 시트 생성: {stem.with_suffix('.md')} (키맵: {stem.with_suffix('.keymap.json')})")
     else:
-        # Multi-run leaderboard rescore table (0-LLM)
-        scores = [
-            eval_metrics.score_run(r, dataset, metric_version=args.metric_version, human_audits=audits)
-            for r in runs
-        ]
         if args.json:
             out_txt = json.dumps(scores, ensure_ascii=False, indent=2)
         else:
@@ -827,9 +969,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--effort", default="", choices=("", "low", "medium", "high"), help="고정 effort")
     p_run.add_argument("--case", action="append", default=[], help="특정 case_id 또는 repo#pr만 실행")
     p_run.add_argument("--limit", type=int, default=0, help="앞에서 N개 케이스만 실행")
-    p_run.add_argument("--repeats", type=int, default=1, help="비결정성 제어 반복 횟수 (기본: 1)")
-    p_run.add_argument("--share-repo-cache", action="store_true", help="기존 repos/ 클론 캐시 공유")
-    p_run.add_argument("--blind", action="store_true", help="2개 타겟 실행 시 블라인드 검수 시트도 자동 생성")
+    p_run.add_argument("--repeats", type=int, default=1, help=f"비결정성 제어 반복 횟수 (기본: 1, 최대: {MAX_REPEATS})")
+    p_run.add_argument("--case-timeout", type=int, default=DEFAULT_CASE_TIMEOUT_SEC,
+                       help=f"케이스당 실행 제한 시간(초, 기본: {DEFAULT_CASE_TIMEOUT_SEC})")
+    p_run.add_argument("--share-repo-cache", action="store_true", help="평가 전용 클론 캐시(.eval/cache/repos)를 실행 간 공유")
+    p_run.add_argument("--blind", action="store_true", help="두 대상의 블라인드 검수 시트 생성 (--repeats 1만 지원)")
     p_run.add_argument("--out-dir", default="", help="원시 실행 결과 저장 디렉토리")
     p_run.add_argument("--dry-plan", action="store_true", help="LLM 호출 없이 실행 계획만 출력")
     p_run.set_defaults(func=cmd_run)

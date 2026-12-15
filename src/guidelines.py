@@ -42,13 +42,11 @@ _POLICY_LIMITS = {
     },
     "large_pr": {"max_changed_lines": (50, 5_000), "max_changed_files": (5, 200)},
 }
-DEFAULT_SIGNAL_GATE = {"enabled": True, "reject_below": 70, "blocking_min": 85}
-_SIGNAL_GATE_FIELDS = frozenset({"enabled", "reject_below", "blocking_min"})
 STAGE_TOKENS = {
     "verify": {
         "required": frozenset("REPO PR HEAD FILE PROBLEM DIFF".split()),
         "allowed": frozenset(
-            ("REPO PR PR_TITLE HEAD MERGE_BASE FILE LINE BLOCKING_LEVEL EVIDENCE_LEVEL "
+            ("REPO PR HEAD MERGE_BASE FILE LINE BLOCKING_LEVEL EVIDENCE_LEVEL "
              "UNVERIFIED_ASSUMPTIONS EXIT_CRITERIA REGRESSION_RISK TITLE PROBLEM FIX DIFF "
              "FILES PRIOR_FINDINGS AUTHOR_NOTES").split()
         ),
@@ -248,22 +246,6 @@ def _validate_policy(data: dict, base_dir: str | Mapping, *, issues: list | None
             value = limits.get(key)
             check(type(value) is int and low <= value <= high, f"{section}.{key}",
                   f"must be an integer in [{low}, {high}]")
-
-    if "signal_gate" in data:
-        sg = mapping(data.get("signal_gate"), "signal_gate")
-        unknown_sg = sorted(set(sg) - _SIGNAL_GATE_FIELDS)
-        if unknown_sg:
-            check(False, "signal_gate", f"unknown field(s): {unknown_sg}")
-        if "enabled" in sg:
-            check(type(sg["enabled"]) is bool, "signal_gate.enabled", "must be a boolean")
-        rb = sg.get("reject_below", DEFAULT_SIGNAL_GATE["reject_below"])
-        bm = sg.get("blocking_min", DEFAULT_SIGNAL_GATE["blocking_min"])
-        rb_ok = check(type(rb) is int and 0 <= rb <= 100, "signal_gate.reject_below",
-                      "must be an integer in [0, 100]")
-        bm_ok = check(type(bm) is int and 0 <= bm <= 100, "signal_gate.blocking_min",
-                      "must be an integer in [0, 100]")
-        if rb_ok and bm_ok:
-            check(rb <= bm, "signal_gate.reject_below", "must be <= signal_gate.blocking_min")
 
     excluded = strings(data.get("exclude_globs"), "exclude_globs")
     for pattern in excluded:
@@ -900,25 +882,6 @@ def assemble_merge_prompt(
     }
 
 
-def signal_gate_config(policy: dict | None) -> dict:
-    """Return normalized signal_gate settings from a guideline policy (disabled when absent)."""
-    sg = policy.get("signal_gate") if isinstance(policy, dict) else None
-    if not isinstance(sg, dict):
-        return {"enabled": False, "reject_below": 70, "blocking_min": 85}
-    enabled = sg.get("enabled")
-    rb = sg.get("reject_below", DEFAULT_SIGNAL_GATE["reject_below"])
-    bm = sg.get("blocking_min", DEFAULT_SIGNAL_GATE["blocking_min"])
-    rb_i = rb if (type(rb) is int and 0 <= rb <= 100) else DEFAULT_SIGNAL_GATE["reject_below"]
-    bm_i = bm if (type(bm) is int and 0 <= bm <= 100) else DEFAULT_SIGNAL_GATE["blocking_min"]
-    if rb_i > bm_i:
-        rb_i, bm_i = DEFAULT_SIGNAL_GATE["reject_below"], DEFAULT_SIGNAL_GATE["blocking_min"]
-    return {
-        "enabled": bool(enabled) if type(enabled) is bool else True,
-        "reject_below": rb_i,
-        "blocking_min": bm_i,
-    }
-
-
 def assemble_verify_prompt(
     policy: dict,
     *,
@@ -930,8 +893,7 @@ def assemble_verify_prompt(
     shared_rel = policy["portable_bundles"]["shared_verify_closure"]
     rel = policy["stage_guidelines"]["verify"]
     shared_body = _read_guideline(base_dir, shared_rel)
-    render_tokens = {"PR_TITLE": "(미기재)", **tokens}
-    stage_body = _render_stage("verify", _read_guideline(base_dir, rel), render_tokens)
+    stage_body = _render_stage("verify", _read_guideline(base_dir, rel), tokens)
     prompt = f"{shared_body}\n\n---\n\n{stage_body}"
     return {
         "prompt": prompt,
@@ -1148,10 +1110,10 @@ def export_agent_bundle(
         "00-core/verification-and-closure.md": "독립 검증·재리뷰·작성자 회신 판정 시 읽기",
         "00-core/author-response-protocol.md": "항상 먼저 읽기(작성자) — 3-Gate·5분기 판정·Proof-Back·Circuit Breaker",
         "10-domains/security-auth-env.md": "인증·토큰·세션·권한·로그·`.env`/CI 변경 시",
-        "10-domains/logic-state-async.md": "비동기·상태 전이·동시성·재시도·에러 경계 변경 시",
-        "10-domains/ui-a11y-compat.md": "UI 레이아웃·모달·접근성·모바일/웹뷰 호환성 변경 시",
+        "10-domains/logic-state-async.md": "기능·상태·비동기 핵심 결함(침묵 실패·이중 제출·입력 검증·재시도) 변경 시",
+        "10-domains/ui-a11y-compat.md": "UI 핵심 사용자 흐름·모달·웹뷰·플랫폼 호환성 변경 시",
         "10-domains/domain-spec.md": "스펙·수용 조건(AC)·비즈니스 정책 분기 변경 시",
-        "10-domains/structure-refactor.md": "공용 타입·브리지 계약·리팩터·모듈 경계 변경 시",
+        "10-domains/structure-refactor.md": "아키텍처·공용 타입·API/브리지 계약·복잡도 변경 시",
         "10-domains/test-verification.md": "테스트 추가·수정·mock/단언 변경 시",
         "10-domains/text-and-docs.md": "단순 문구·번역·JSON·문서만 변경 시",
         "10-domains/large-pr.md": "대형 PR(파일 20+ 또는 부분 검토) 시",

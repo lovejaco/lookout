@@ -116,6 +116,26 @@ class HandlerTest(unittest.TestCase):
         self.assertTrue(plan["partial_review"])
         self.assertEqual(plan["pending_after"], ["AGENTS.md"])
 
+    def test_code_precedes_larger_locale_when_budget_fits_one(self):
+        code = _diff_chunk("src/core.py", "value = 1")
+        path = "locales/ko/strings.json"
+        rows = [f'"k{i}": "{"v" * 80}",' for i in range(8)]
+        locale = (f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -0,0 +1,{len(rows)} @@\n"
+                  + "".join(f"+{row}\n" for row in rows))
+        self.policy["budgets"]["max_diff_chars"] = len(locale)
+        plan, _ = self._plan(locale + code, title="update core")
+        self.assertEqual(plan["included_files"], ["src/core.py"])
+        self.assertEqual(plan["pending_after"], [path])
+
+    def test_oversize_documentation_svg_does_not_hold_approval(self):
+        code = _diff_chunk("src/core.py", "value = 1")
+        self.policy["budgets"]["max_diff_chars"] = len(code)
+        plan, _ = self._plan(code + _diff_chunk("docs/architecture.svg", "<svg>" + "x" * 900), title="update core")
+        self.assertEqual(plan["included_files"], ["src/core.py"])
+        self.assertFalse(plan["partial_review"])
+        self.assertEqual(plan["pending_after"], [])
+        self.assertEqual(plan["omitted_test_doc_files"], ["docs/architecture.svg"])
+
     def test_light_pr_has_zero_handler_llm_calls_and_single_sonnet_slot(self):
         plan, prompts = self._plan(LOCALE_DIFF, title="copy: update email")
         self.assertEqual(plan["tier"], "light")
@@ -225,7 +245,7 @@ class HandlerTest(unittest.TestCase):
             {**valid_base, "rule": "r4-med-conf", "blocking_level": "blocking", "confidence": "medium"},  # R4
             {**valid_base, "rule": "r5-approved", "blocking_level": "blocking"},  # R5 after approval
         ]
-        policy_r5 = {**self.policy, "budgets": {**self.policy["budgets"], "max_findings": 8, "max_non_blocking_findings": 5}}
+        policy_r5 = {**self.policy, "budgets": {**self.policy["budgets"], "max_non_blocking_findings": 5}}
         syn = handler.synthesize_review(
             policy_r5, plan, {"primary": {"findings": findings}, "adversarial": {"findings": []}},
             raw_diff=AUTH_DIFF,
@@ -405,28 +425,11 @@ class HandlerTest(unittest.TestCase):
             raw_diff=AUTH_DIFF,
         )
         kept_rules = [f["rule"] for f in syn["findings"]]
-        self.assertEqual(kept_rules, ["nb-hi-hi"])
-        deferred = handler.synthesize_review(
-            self.policy, plan, {"primary": {"findings": cands}, "adversarial": {"findings": []}},
-            raw_diff=AUTH_DIFF, defer_non_blocking_cap=True,
-        )
-        self.assertEqual(len(deferred["findings"]), 4)
+        self.assertEqual(kept_rules, ["nb-hi-hi", "nb-hi-med", "nb-med-hi-1"])
         rej_by_rule = {r["fp"].split(":")[-1]: r["reason"] for r in syn["rejected"]}
         self.assertEqual(rej_by_rule["nb-low-hi"], "non_blocking_low_severity_dropped")
         self.assertEqual(rej_by_rule["nb-med-med"], "non_blocking_low_confidence_dropped")
-        self.assertEqual(rej_by_rule["nb-hi-med"], "max_non_blocking_cap")
-        self.assertEqual(rej_by_rule["nb-med-hi-1"], "max_non_blocking_cap")
         self.assertEqual(rej_by_rule["nb-med-hi-2"], "max_non_blocking_cap")
-
-        # Custom max_non_blocking_findings=3 still caps cleanly at 3
-        policy_nb3 = {**self.policy, "budgets": {**self.policy["budgets"], "max_findings": 8, "max_non_blocking_findings": 3}}
-        syn3 = handler.synthesize_review(
-            policy_nb3, plan, {"primary": {"findings": cands}, "adversarial": {"findings": []}},
-            raw_diff=AUTH_DIFF,
-        )
-        self.assertEqual([f["rule"] for f in syn3["findings"]], ["nb-hi-hi", "nb-hi-med", "nb-med-hi-1"])
-        rej3 = {r["fp"].split(":")[-1]: r["reason"] for r in syn3["rejected"]}
-        self.assertEqual(rej3["nb-med-hi-2"], "max_non_blocking_cap")
 
     def test_converge_deep_scope_guard_and_dual_slot_verdicts(self):
         plan, _ = self._plan(

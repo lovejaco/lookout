@@ -29,7 +29,6 @@ SUPPORTED_METRIC_VERSIONS = ("v1",)
 DEFAULT_GUARDRAILS = {
     "max_fp_overblock_rate": 0.20,
     "max_must_catch_miss_rate": 0.20,
-    "min_citation_grounding_rate": 0.85,
     "max_p90_duration_sec": 900.0,
 }
 
@@ -111,12 +110,103 @@ def _open_ro_sqlite(db_path: str) -> sqlite3.Connection:
     return conn
 
 
+def _row_get(row: Any, key: str, default: Any = None) -> Any:
+    if isinstance(row, dict):
+        return row.get(key, default)
+    try:
+        return row[key]
+    except (IndexError, KeyError):
+        return default
+
+
 def _is_foreign_finding(row: Any) -> bool:
-    fp = str(row["fp"] or "")
-    if fp.startswith("foreign:"):
-        return True
-    body = _safe_json_loads(row["body"], {})
-    return bool(body.get("foreign_blocker") or body.get("source") == "foreign" or body.get("foreign_comment_url"))
+    cid = str(_row_get(row, "comment_id") or "").strip()
+    if cid:
+        return cid == "exists"
+    body = _safe_json_loads(_row_get(row, "body"), {})
+    return bool(body.get("foreign_comment_url"))
+
+
+def _resolve_digest_result_json(
+    c: sqlite3.Connection,
+    row: Any,
+    *,
+    has_reused_col: bool,
+    orig_cache: dict[int, dict[str, Any]],
+) -> dict[str, Any]:
+    raw = _row_get(row, "result_json")
+    if raw:
+        return _safe_json_loads(raw, {})
+    if has_reused_col:
+        reused_id = _row_get(row, "reused_from_id")
+        if reused_id:
+            oid = int(reused_id)
+            if oid not in orig_cache:
+                orig = c.execute(
+                    "SELECT result_json FROM pr_comment_digests WHERE id = ?",
+                    (oid,),
+                ).fetchone()
+                orig_cache[oid] = _safe_json_loads(orig["result_json"], {}) if orig else {}
+            return orig_cache[oid]
+    return {}
+
+
+def _latest_pass_gap_digests_by_pr(
+    c: sqlite3.Connection,
+    *,
+    cutoff: float | None = None,
+) -> tuple[int, dict[tuple[str, int], tuple[Any, dict[str, Any]]]]:
+    """Return (ready_rows_count, {(repo, pr_number): (row, parsed_result_json)}) for latest ready pass_gap per PR."""
+    cols = {r["name"] for r in c.execute("PRAGMA table_info(pr_comment_digests)").fetchall()}
+    has_reused = "reused_from_id" in cols
+    sel_cols = "id, repo, pr_number, head_sha, result_json" + (", reused_from_id" if has_reused else "")
+    dg_where = " WHERE status='ready'" + (" AND created_at >= ?" if cutoff is not None else "")
+    dg_args = (cutoff,) if cutoff is not None else ()
+    rows = c.execute(
+        f"SELECT {sel_cols} FROM pr_comment_digests{dg_where} ORDER BY id DESC",
+        dg_args,
+    ).fetchall()
+    orig_cache: dict[int, dict[str, Any]] = {}
+    latest_by_pr: dict[tuple[str, int], tuple[Any, dict[str, Any]]] = {}
+    for d in rows:
+        key = (str(d["repo"]), int(d["pr_number"]))
+        if key in latest_by_pr:
+            continue
+        rj = _resolve_digest_result_json(c, d, has_reused_col=has_reused, orig_cache=orig_cache)
+        pg = rj.get("pass_gap")
+        if not isinstance(pg, dict) or not pg:
+            continue
+        if rj.get("mode") not in (None, "", "pass_gap"):
+            continue
+        latest_by_pr[key] = (d, rj)
+    return len(rows), latest_by_pr
+
+
+def _extract_group_files(grp: dict[str, Any]) -> list[str]:
+    files: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: Any) -> None:
+        p = str(raw or "").strip().replace("\\", "/")
+        while p.startswith("./"):
+            p = p[2:]
+        if p and p not in seen:
+            seen.add(p)
+            files.append(p)
+
+    aff = grp.get("affected_files")
+    if isinstance(aff, list):
+        for path in aff:
+            if isinstance(path, str):
+                _add(path)
+    if not files:
+        for key in ("code_citations", "sources"):
+            items = grp.get(key)
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict):
+                        _add(item.get("path"))
+    return files
 
 
 # ── Track A: Online Live Telemetry (Read-Only) ────────────────────────────────
@@ -213,17 +303,14 @@ def compute_live_telemetry(db_path: str, *, days: int | None = None) -> dict[str
             for r in c.execute(f"SELECT disposition FROM pr_finding_dispositions{w_sql}", w_args).fetchall():
                 dispositions[str(r["disposition"] or "unknown")] += 1
 
-        # Pass-gap recall signal
+        # Pass-gap recall signal (latest ready pass_gap digest per PR)
         digests_ready = 0
         digests_with_pass_gap = 0
         pass_gap_verdicts: Counter[str] = Counter()
         pass_gap_actions: Counter[str] = Counter()
         if "pr_comment_digests" in tables:
-            dg_where = " WHERE status='ready'" + (" AND created_at >= ?" if cutoff is not None else "")
-            dg_args = (cutoff,) if cutoff is not None else ()
-            for d in c.execute(f"SELECT result_json FROM pr_comment_digests{dg_where}", dg_args).fetchall():
-                digests_ready += 1
-                rj = _safe_json_loads(d["result_json"], {})
+            digests_ready, latest_pg_by_pr = _latest_pass_gap_digests_by_pr(c, cutoff=cutoff)
+            for _d, rj in latest_pg_by_pr.values():
                 pg = rj.get("pass_gap")
                 if not isinstance(pg, dict) or not pg:
                     continue
@@ -237,7 +324,7 @@ def compute_live_telemetry(db_path: str, *, days: int | None = None) -> dict[str
                     ra_s = str(ra or "unknown")
                 pass_gap_actions[ra_s] += 1
 
-        # Convergence & Latency
+        # Convergence & Latency (completed attempts only for round counts & durations)
         rounds_dist: Counter[int] = Counter()
         durations: list[float] = []
         attempts_total = 0
@@ -246,8 +333,10 @@ def compute_live_telemetry(db_path: str, *, days: int | None = None) -> dict[str
             att_by_pr: dict[tuple[str, int], int] = defaultdict(int)
             for a in c.execute(f"SELECT repo, pr_number, status, created_at, updated_at FROM review_attempts{w_sql}", w_args).fetchall():
                 attempts_total += 1
+                if a["status"] != "completed":
+                    continue
                 att_by_pr[(str(a["repo"]), int(a["pr_number"]))] += 1
-                if a["status"] == "completed" and a["created_at"] and a["updated_at"] and float(a["updated_at"]) >= float(a["created_at"]):
+                if a["created_at"] and a["updated_at"] and float(a["updated_at"]) >= float(a["created_at"]):
                     durations.append(float(a["updated_at"]) - float(a["created_at"]))
             unique_attempt_prs = len(att_by_pr)
             for cnt in att_by_pr.values():
@@ -346,6 +435,7 @@ def format_telemetry_markdown(t: dict[str, Any]) -> str:
     lines = [
         f"# Lookout 라이브 리뷰 품질 텔레메트리 ({win})",
         f"- 생성 시각: `{t['generated_at']}` · 지표 스키마: `{t['metric_schema_version']}`",
+        *([f"- DB: `{t['db_path']}`"] if t.get("db_path") else []),
         f"- 관측 기간: `{ov['period_start']}` ~ `{ov['period_end']}` · 고유 PR **{ov['unique_prs']}건** · 리뷰 카드 **{ov['review_cards']}건** · 지적 **{ov['total_findings']}건**",
         "",
         "## 핵심 4축 요약",
@@ -381,7 +471,7 @@ def _finding_rubric_entry(f: Any, *, source: str) -> dict[str, Any]:
         "line": str(f["line"] or "").strip(),
         "title": str(f["title"] or "").strip(),
         "fp": str(f["fp"] or "").strip(),
-        "keywords": sorted(_tokenize(f"{f['title'] or ''} {problem} {f['fp'] or ''}"))[:12],
+        "keywords": sorted(_tokenize(f"{f['title'] or ''} {problem}"))[:12],
         "notes": problem[:240],
     }
 
@@ -407,41 +497,43 @@ def build_dataset_draft(
         for f in findings:
             f_by_pr[(str(f["repo"]), int(f["pr_number"]))].append(f)
 
-        # Pass-gap missed blockers by PR
+        # Pass-gap missed blockers by PR (evaluate only each PR's latest ready pass_gap digest)
         pg_missed_by_pr: dict[tuple[str, int], list[dict[str, Any]]] = defaultdict(list)
         if "pr_comment_digests" in tables:
-            for d in c.execute(
-                "SELECT repo, pr_number, head_sha, result_json FROM pr_comment_digests "
-                "WHERE status='ready' AND result_json LIKE '%pass_gap%' ORDER BY id DESC"
-            ).fetchall():
-                key = (str(d["repo"]), int(d["pr_number"]))
-                if key in pg_missed_by_pr:
-                    continue
-                rj = _safe_json_loads(d["result_json"], {})
+            _ready_cnt, latest_pg_by_pr = _latest_pass_gap_digests_by_pr(c)
+            for key, (d, rj) in latest_pg_by_pr.items():
                 pg = rj.get("pass_gap")
                 if not isinstance(pg, dict):
                     continue
                 vc = pg.get("verdict_counts") or {}
                 if int(vc.get("likely_missed_blocker") or 0) <= 0:
                     continue
-                # Extract missed topics from groups if available
+                # Extract missed topics from groups matching comment_digest.py pass_gap schema
                 missed_entries: list[dict[str, Any]] = []
                 for grp in (rj.get("groups") or []):
                     if not isinstance(grp, dict):
                         continue
-                    gv = str(grp.get("pass_gap_verdict") or grp.get("gap_verdict") or "")
+                    gv = str(grp.get("gap_verdict") or "").strip()
                     if gv == "likely_missed_blocker":
-                        title = str(grp.get("title") or grp.get("topic") or "").strip()
-                        reason = str(grp.get("pass_gap_reason") or grp.get("summary") or "").strip()
+                        title = str(grp.get("plain_title") or "").strip()
+                        problem = str(grp.get("plain_problem") or "").strip()
+                        reason = str(grp.get("gap_reason") or "").strip()
+                        notes_parts: list[str] = []
+                        for part in (problem, reason):
+                            if part and part not in notes_parts:
+                                notes_parts.append(part)
+                        notes = " — ".join(notes_parts)
+                        files = _extract_group_files(grp)
+                        file_val = files[0] if len(files) == 1 else ""
                         missed_entries.append({
                             "id": f"pg-{d['pr_number']}-{len(missed_entries) + 1}",
                             "source": "pass_gap_likely_missed_blocker",
-                            "file": str(grp.get("file") or "").strip(),
+                            "file": file_val,
                             "line": "",
                             "title": title or "타 리뷰어 차단 쟁점",
                             "fp": "",
-                            "keywords": sorted(_tokenize(f"{title} {reason}"))[:12],
-                            "notes": reason[:240],
+                            "keywords": sorted(_tokenize(f"{title} {problem} {reason}"))[:12],
+                            "notes": notes[:240],
                         })
                 if not missed_entries:
                     missed_entries.append({
@@ -646,49 +738,28 @@ def _norm_path(path: str) -> str:
     p = str(path or "").strip().replace("\\", "/")
     while p.startswith("./"):
         p = p[2:]
-    return p.lower()
+    return p
 
 
 def _finding_matches_rubric_item(finding: dict[str, Any], item: dict[str, Any]) -> bool:
     """Deterministic file + token overlap match between an emitted finding and a rubric entry."""
-    f_fp = str(finding.get("fp") or "").strip().lower()
-    r_fp = str(item.get("fp") or "").strip().lower()
-    if f_fp and r_fp and f_fp == r_fp:
-        return True
-
     f_file = _norm_path(finding.get("file") or "")
     r_file = _norm_path(item.get("file") or "")
-    same_file = False
-    if f_file and r_file:
-        same_file = (
-            f_file == r_file
-            or f_file.endswith("/" + r_file)
-            or r_file.endswith("/" + f_file)
-            or os.path.basename(f_file) == os.path.basename(r_file)
-        )
-        if not same_file:
-            return False
+    if f_file and r_file and f_file != r_file:
+        return False
 
-    f_text = " ".join([
-        str(finding.get("title") or ""),
-        str(finding.get("problem") or ""),
-        str(finding.get("fp") or ""),
-    ])
-    r_text = " ".join([
-        str(item.get("title") or ""),
-        str(item.get("notes") or ""),
-        " ".join(str(k) for k in (item.get("keywords") or [])),
-    ])
-    f_toks = _tokenize(f_text)
-    r_toks = _tokenize(r_text)
+    # Older mined rubrics included fingerprint metadata in their keyword list.
+    # Keep words independently supported by the description, even if also in fp.
+    f_toks = _tokenize(f"{finding.get('title') or ''} {finding.get('problem') or ''}")
+    r_toks = _tokenize(f"{item.get('title') or ''} {item.get('notes') or ''} {item.get('problem') or ''}")
+    keywords = _tokenize(" ".join(map(str, item.get("keywords") or [])))
+    r_toks |= keywords - _tokenize(f"{item.get('fp') or ''} {r_file}")
     if not f_toks or not r_toks:
-        return same_file and bool(f_file and r_file)
+        return False
     overlap = len(f_toks & r_toks)
-    min_len = max(1, min(len(f_toks), len(r_toks)))
-    containment = overlap / float(min_len)
-    if same_file:
-        return overlap >= 2 or containment >= 0.35
-    return overlap >= 3 and containment >= 0.40
+    if f_file and r_file:
+        return overlap >= 2 or f_toks == r_toks
+    return overlap >= 3 and overlap / min(len(f_toks), len(r_toks)) >= 0.40
 
 
 def _finding_audit_key(case_id: str, finding: dict[str, Any], idx: int) -> str:
@@ -730,6 +801,12 @@ def score_run(
     ds_by_id = {str(c["case_id"]): c for c in (dataset.get("cases") or [])}
     case_runs = list(run.get("cases") or [])
 
+    expected = Counter({cid: run.get("repeats", 1) for cid in ds_by_id})
+    observed = Counter(str(c.get("case_id") or "") for c in case_runs)
+    coverage = {
+        "missing": dict(expected - observed),
+        "unexpected": dict(observed - expected),
+    }
     ok_cases = 0
     durations: list[float] = []
     llm_calls_list: list[int] = []
@@ -737,8 +814,6 @@ def score_run(
     gate_total = 0
     prompt_checked = 0
     prompt_missing = 0
-    cit_verified = 0
-    cit_rejected = 0
 
     must_catch_total = 0
     must_catch_hits = 0
@@ -779,10 +854,6 @@ def score_run(
         total_blocking_posted += int(cr.get("posted_blocking_count") if cr.get("posted_blocking_count") is not None else len(active_blk))
         total_non_blocking_posted += int(cr.get("posted_non_blocking_count") or 0)
         verifier_rejected_total += int(cr.get("verifier_rejected_count") or 0)
-
-        for f in (cr.get("findings") or []):
-            cit_verified += int(f.get("verified_citations") or 0)
-            cit_rejected += int(f.get("rejected_citations") or 0)
 
         expected_gate = str(rubric.get("expected_gate") or "")
         actual_gate = str(cr.get("actual_gate") or ("block" if active_blk else "pass_or_note")) if status == "ok" else "error"
@@ -880,7 +951,6 @@ def score_run(
         round(1.0 - must_catch_recall, 4) if must_catch_recall is not None else None
     )
     fp_overblock_rate = _ratio(judged_fp_or_overblock, judged_total)
-    citation_grounding_rate = _ratio(cit_verified, cit_verified + cit_rejected)
     prompt_cov_rate = _ratio(prompt_checked - prompt_missing, prompt_checked)
 
     f05 = _f_beta(blocking_precision, must_catch_recall, 0.5)
@@ -890,11 +960,6 @@ def score_run(
         if val is None:
             return "na"
         return "pass" if val <= limit else "fail"
-
-    def _check_min(val: float | None, limit: float) -> str:
-        if val is None:
-            return "na"
-        return "pass" if val >= limit else "fail"
 
     guardrail_results = {
         "fp_overblock_rate": {
@@ -909,12 +974,6 @@ def score_run(
             "op": "<=",
             "status": _check_max(must_catch_miss_rate, gr_cfg["max_must_catch_miss_rate"]),
         },
-        "citation_grounding_rate": {
-            "value": citation_grounding_rate,
-            "threshold": gr_cfg["min_citation_grounding_rate"],
-            "op": ">=",
-            "status": _check_min(citation_grounding_rate, gr_cfg["min_citation_grounding_rate"]),
-        },
         "p90_duration_sec": {
             "value": p90_dur,
             "threshold": gr_cfg["max_p90_duration_sec"],
@@ -923,7 +982,8 @@ def score_run(
         },
     }
     guardrails_all_pass = (
-        ok_cases == len(case_runs)
+        observed == expected
+        and ok_cases == len(case_runs)
         and ok_cases > 0
         and all(g["status"] in ("pass", "na") for g in guardrail_results.values())
     )
@@ -946,6 +1006,7 @@ def score_run(
             "must_catch_recall": must_catch_recall,
         },
         "tier1_deterministic": {
+            "case_coverage": coverage,
             "cases_total": len(case_runs),
             "cases_ok": ok_cases,
             "success_rate": _ratio(ok_cases, len(case_runs)),
@@ -958,9 +1019,6 @@ def score_run(
             "total_blocking_posted": total_blocking_posted,
             "total_non_blocking_posted": total_non_blocking_posted,
             "verifier_rejected_total": verifier_rejected_total,
-            "citation_verified": cit_verified,
-            "citation_rejected": cit_rejected,
-            "citation_grounding_rate": citation_grounding_rate,
             "prompt_file_coverage_rate": prompt_cov_rate,
         },
         "tier2_rubric": {
@@ -1026,7 +1084,8 @@ def format_score_comparison_markdown(
         f"| 과잉차단·오탐률 (낮을수록 좋음) | {_fmt_pct(t2a['fp_overblock_rate'])} | {_fmt_pct(t2b['fp_overblock_rate'])} | {_delta(t2a['fp_overblock_rate'], t2b['fp_overblock_rate'], lower_better=True)} |",
         f"| 게이트 일치율 (`block` vs `pass`) | {_fmt_pct(t1a['gate_accuracy'])} | {_fmt_pct(t1b['gate_accuracy'])} | {_delta(t1a['gate_accuracy'], t1b['gate_accuracy'])} |",
         f"| 실행 성공률 | {_fmt_pct(t1a['success_rate'])} | {_fmt_pct(t1b['success_rate'])} | {_delta(t1a['success_rate'], t1b['success_rate'])} |",
-        f"| 코드 근거 실존율 | {_fmt_pct(t1a['citation_grounding_rate'])} | {_fmt_pct(t1b['citation_grounding_rate'])} | {_delta(t1a['citation_grounding_rate'], t1b['citation_grounding_rate'])} |",
+        # Review findings do not store code citations, so a run cannot measure grounding.
+        "| 코드 근거 실존율 | 미측정 | 미측정 | - |",
         f"| 소요 시간 P50 / P90 (초) | {_fmt_dur(t1a['p50_duration_sec'])} / {_fmt_dur(t1a['p90_duration_sec'])} | {_fmt_dur(t1b['p50_duration_sec'])} / {_fmt_dur(t1b['p90_duration_sec'])} | {_delta(t1a['p90_duration_sec'], t1b['p90_duration_sec'], is_pct=False, lower_better=True)} (P90s) |",
         f"| 게시 차단 수 / 비차단 수 / Verifier 기각 | {t1a['total_blocking_posted']} / {t1a['total_non_blocking_posted']} / {t1a['verifier_rejected_total']} | {t1b['total_blocking_posted']} / {t1b['total_non_blocking_posted']} / {t1b['verifier_rejected_total']} | - |",
         f"| 미판정 신규 차단 수 (블라인드 검수 대상) | {t2a['unjudged_blocking_count']}건 | {t2b['unjudged_blocking_count']}건 | - |",
@@ -1059,7 +1118,19 @@ def format_score_comparison_markdown(
 # ── Track B (Tier 3): Blind Diff-Only Human Audit & Rubric Enrichment ─────────
 
 
+def _blind_failed(case: dict[str, Any]) -> bool:
+    # Older runs omit status and rely on the gate or findings alone.
+    return case.get("status", "ok") != "ok" or case.get("actual_gate") == "error"
+
+
 def _case_disagrees(ca: dict[str, Any], cb: dict[str, Any]) -> bool:
+    failed_a, failed_b = _blind_failed(ca), _blind_failed(cb)
+    if failed_a or failed_b:
+        return failed_a != failed_b
+    return _gate_disagrees(ca, cb)
+
+
+def _gate_disagrees(ca: dict[str, Any], cb: dict[str, Any]) -> bool:
     ga = ca.get("actual_gate") or ("block" if _active_blocking_findings(ca) else "pass_or_note")
     gb = cb.get("actual_gate") or ("block" if _active_blocking_findings(cb) else "pass_or_note")
     if ga != gb:
@@ -1109,22 +1180,29 @@ def build_blind_comparison(
         if not ca or not cb:
             continue
         disagrees = _case_disagrees(ca, cb)
-        if diff_only and not disagrees:
+        failed = _blind_failed(ca) or _blind_failed(cb)
+        if diff_only and not (disagrees or failed):
             continue
-        flip = bool(rng.getrandbits(1))
+        # Newly visible failures must not consume a draw from the original X/Y sequence.
+        if diff_only and failed and not _gate_disagrees(ca, cb):
+            flip = bool(hashlib.sha256(f"{seed_val}:failure:{cid}".encode()).digest()[0] & 1)
+        else:
+            flip = bool(rng.getrandbits(1))
         slot_x, slot_y = (cb, ca) if flip else (ca, cb)
         key_map["case_slots"][cid] = {
             "X": "run_b" if flip else "run_a",
             "Y": "run_a" if flip else "run_b",
         }
 
-        def _strip_slot(cr: dict[str, Any]) -> dict[str, Any]:
+        def _strip_slot(slot: str, cr: dict[str, Any]) -> dict[str, Any]:
+            if _blind_failed(cr):
+                return {"actual_gate": "error", "blocking_findings": []}
             blk = _active_blocking_findings(cr)
             return {
                 "actual_gate": cr.get("actual_gate") or ("block" if blk else "pass_or_note"),
                 "blocking_findings": [
                     {
-                        "audit_key": _finding_audit_key(cid, f, idx),
+                        "audit_key": f"{slot}::{_finding_audit_key(cid, f, idx)}",
                         "file": f.get("file") or "",
                         "line": f.get("line") or "",
                         "title": f.get("title") or "",
@@ -1145,8 +1223,8 @@ def build_blind_comparison(
             "category": ca.get("category") or ds_case.get("category"),
             "disagrees": disagrees,
             "expected_gate": (ds_case.get("rubric") or {}).get("expected_gate"),
-            "slot_X": _strip_slot(slot_x),
-            "slot_Y": _strip_slot(slot_y),
+            "slot_X": _strip_slot("X", slot_x),
+            "slot_Y": _strip_slot("Y", slot_y),
             "human_verdict": {
                 "winner": "",  # "X" | "Y" | "tie"
                 "finding_labels": {},  # audit_key -> "TP-Block" | "TP-Note" | "Over-block" | "FP"
@@ -1162,18 +1240,25 @@ def build_blind_comparison(
         "cases": blind_cases,
     }
 
+    has_errors = any(bc[slot]["actual_gate"] == "error" for bc in blind_cases for slot in ("slot_X", "slot_Y"))
+    scope = "판정이 엇갈린 케이스 및 실행 실패" if has_errors else "판정이 엇갈린 케이스만 추출"
     md_lines = [
         f"# 블라인드 A/B 검수 시트 (`{blind_packet['suite_name']}`)",
         f"- 출처(Origin/Fork 등)는 케이스마다 무작위로 `안 X` / `안 Y`에 배치되었습니다.",
-        f"- 검수 대상: **{len(blind_cases)}건** ({'판정이 엇갈린 케이스만 추출' if diff_only else '전체 케이스'})",
+        f"- 검수 대상: **{len(blind_cases)}건** ({scope if diff_only else '전체 케이스'})",
         "- 각 차단 지적에 대해 `TP-Block` / `TP-Note` / `Over-block` / `FP` 중 하나를 선택하고, 케이스별 승자(`X` / `Y` / `tie`)를 기록하세요.",
         "",
     ]
     for bc in blind_cases:
         md_lines.append(f"## `{bc['case_id']}` — {bc['repo']}#{bc['pr_number']} (`{str(bc['head_sha'] or '')[:10]}`)")
         md_lines.append(f"- 유형: `{bc['category']}` · 기대 게이트: `{bc['expected_gate'] or '-'}`")
+        if any(bc[slot]["actual_gate"] == "error" for slot in ("slot_X", "slot_Y")):
+            md_lines.append("- **실행 실패로 승자 검수 불가** — 승자는 비워 두고 실패한 실행을 다시 진행하세요.")
         for slot_label, slot_key in (("안 X", "slot_X"), ("안 Y", "slot_Y")):
             sl = bc[slot_key]
+            if sl["actual_gate"] == "error":
+                md_lines.append(f"### {slot_label} — 실행 실패 (`error`)")
+                continue
             md_lines.append(f"### {slot_label} — 게이트: `{sl['actual_gate']}` (차단 {len(sl['blocking_findings'])}건)")
             if not sl["blocking_findings"]:
                 md_lines.append("- *(차단 지적 없음)*")
@@ -1215,6 +1300,11 @@ def unblind_audit_results(
             wins["tie"] += 1
 
         labels = hv.get("finding_labels") or {}
+        # Reject ambiguous legacy packets instead of assigning one verdict twice.
+        keys = [f.get("audit_key") for slot in ("slot_X", "slot_Y")
+                for f in bc[slot]["blocking_findings"]]
+        if any(count > 1 and key in labels for key, count in Counter(keys).items()):
+            raise ValueError(f"Ambiguous audit key in {cid}. Regenerate the blind packet.")
         for slot_letter, slot_key in (("X", "slot_X"), ("Y", "slot_Y")):
             real_ref = mapping[slot_letter]
             target_audits = audits_a if real_ref == "run_a" else audits_b
@@ -1223,6 +1313,7 @@ def unblind_audit_results(
                 lbl = str(labels.get(akey) or "").strip()
                 if lbl not in AUDIT_LABELS:
                     continue
+                akey = akey.removeprefix(f"{slot_letter}::")
                 target_audits[akey] = lbl
                 entry = {
                     "id": f"audit-{hashlib.sha256(akey.encode('utf-8')).hexdigest()[:8]}",
@@ -1241,6 +1332,8 @@ def unblind_audit_results(
 
     return {
         "unblinded_at": _utc_now_iso(),
+        "run_id_a": key_map["run_a"].get("run_id"),
+        "run_id_b": key_map["run_b"].get("run_id"),
         "target_a": name_a,
         "target_b": name_b,
         "wins": {

@@ -122,7 +122,8 @@
           : '';
       }
       const initial = res.data.custom != null ? res.data.custom : { version: 1, extra_models: {}, effort_contracts: {} };
-      ta.value = JSON.stringify(initial, null, 2);
+      // defaultValue 도 맞춘다 — 페이지의 lookoutBusy 가 '불러온 뒤 고쳤나'를 이 값과 비교한다
+      ta.value = ta.defaultValue = JSON.stringify(initial, null, 2);
     } catch (err) {
       badge.textContent = '로드 실패';
       badge.className = 'gl-badge bad';
@@ -203,10 +204,10 @@
    * ------------------------------------------------------------------ */
   const GL_PERSP_LABELS = {
     security_auth: '보안 · 인증 · 환경설정',
-    logic_state_async: '기능 · 상태 · 비동기 경합',
+    logic_state_async: '기능 · 상태 · 비동기 핵심 결함',
     domain_spec: '도메인 정책 · 스펙 대조',
-    ui_a11y_compat: 'UI · 접근성 · 플랫폼 호환성',
-    structure_refactor: '구조 변경 · 리팩터 · 타입 경계',
+    ui_a11y_compat: 'UI · 플랫폼 핵심 사용성 결함',
+    structure_refactor: '아키텍처 · 계약 경계 · 복잡도',
     test_only: '테스트 보강 · 단언 검증',
     text_only: '단순 텍스트 · 번역 · 문서',
     large_pr: '대형 PR 핵심 경로 우선 검토',
@@ -222,7 +223,7 @@
     '20-engines/claude.md': 'Claude 도구 사용법',
     '20-engines/codex.md': 'Codex 도구 사용법',
     '20-engines/agy.md': 'AGY 도구 사용법',
-    '30-stages/review-lens.md': '사전 리뷰 렌즈 브리프',
+    '30-stages/review-lens.md': '사전 리뷰 렌즈 브리프 (Macro-First)',
     '30-stages/handler-merge.md': '다중 슬롯 후보 병합 판정',
     '30-stages/verify.md': '반증 검증기 (Verifier)',
     '30-stages/closure.md': '기존 지적 해소 판정 (Closure)',
@@ -285,6 +286,7 @@
     previewRes: null,
     previewBusy: false,
     testRun: null,
+    testStarting: false, // 시작 요청이 응답하기 전 — 이때는 testRun·run_id 가 아직 없다
     pollTimer: null,
     sideScrollTop: 0,
     pgScrollTop: 0,
@@ -1239,7 +1241,9 @@
       engine: GL.engine || null,
       draft_files: GL.includeDrafts && Object.keys(GL.drafts).length ? GL.drafts : null,
     };
-    const res = await _glPost('/api/guidelines/test/start', payload);
+    let res;
+    GL.testStarting = true;
+    try { res = await _glPost('/api/guidelines/test/start', payload); } finally { GL.testStarting = false; }
     if (!res.data.ok) {
       _glToast('테스트 시작 실패: ' + (res.data.error || ('HTTP ' + res.status)), false);
       GL.testRun = { status: 'failed', error: res.data.error || ('HTTP ' + res.status) };
@@ -1289,6 +1293,13 @@
   window.glToggleNewForm = glToggleNewForm;
   window.glSaveFile = glSaveFile;
   window.glResetFile = glResetFile;
+  // 페이지의 lookoutBusy 가 묻는다 — 초안·직접 Diff 는 창을 닫거나 모드를 바꿔 입력칸이 사라져도 이 페이지에만 남는다
+  window.glBusy = function () {
+    // 창을 닫으면 상태 조회가 멈춰 status 가 'running' 에 굳는다 — 아직 조회 중인 실행만 센다
+    const s = GL.pollTimer && GL.testRun && GL.testRun.status;
+    return Object.keys(GL.drafts).length > 0 || !!(GL.inlineTitle.trim() || GL.inlineDiff.trim()) ||
+      GL.testStarting || s === 'running' || s === 'starting';
+  };
   window.glTogglePerspective = glTogglePerspective;
   window.glCreatePerspective = glCreatePerspective;
   window.glSetTargetMode = glSetTargetMode;

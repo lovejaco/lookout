@@ -276,6 +276,11 @@ def clear_engine_cooldown(c, engine: str | None = None) -> dict:
     return active_cooldowns(c)
 
 
+def is_engine_cooling(c, engine: str) -> bool:
+    """Return True when `engine` currently has an active quota cooldown."""
+    return engine in active_cooldowns(c)
+
+
 def run(prompt: str, engine: str = "claude", **kw) -> str:
     if engine == "codex":
         return codex_runner.run(prompt, **kw)

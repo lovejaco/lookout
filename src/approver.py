@@ -566,8 +566,8 @@ def sanitize_approve_note(raw: str | None) -> str:
     try:
         from . import comment_digest
         text = comment_digest.redact_secrets(text, limit=MAX_APPROVE_NOTE_CHARS)
-    except Exception:  # noqa: BLE001
-        text = text[:MAX_APPROVE_NOTE_CHARS]
+    except Exception:  # noqa: BLE001 - fail-closed: never emit unredacted note if secret redaction fails
+        return ""
     return text.strip()
 
 
@@ -869,7 +869,12 @@ def _process_gate_locked(c, card):
         db.log_event(c, "approve_checks_failing_proceed", card["key"],
                      {"note": "CI 실패하지만 사람이 승인 결정 → 진행"})
 
-    if CFG["dry_run_approve"] or settings.is_post_paused(c):
+    if settings.is_post_paused(c):
+        db.set_status(c, card["id"], "approve_blocked", blocked=1)
+        db.log_event(c, "approve_held_post_paused", card["key"])
+        return
+
+    if CFG["dry_run_approve"]:
         skipped = [f["fp"] for f in deferred_nb if not _mark_deferred_row(c, f, "DRYRUN")]
         if skipped:
             db.log_event(c, "deferred_row_changed_during_send", card["key"],
