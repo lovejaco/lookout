@@ -1,0 +1,52 @@
+guidelines/00-core/output-schema.md
+  h_f2387f3fa00215 29-30
+guidelines/00-core/scope-and-blocking.md
+  h_f2387f3fa00215 13,63,68
+guidelines/00-core/verification-and-closure.md
+  h_f2387f3fa00215 4,10-12,18,20,32
+guidelines/30-stages/verify.md
+  h_f2387f3fa00215 9,11-15,17-19,50-51
+guidelines/policy.json
+  h_f2387f3fa00215 33-45,52
+src/commenter.py
+  h_f2387f3fa00215 305-307
+src/db.py
+  h_f2387f3fa00215 2040
+src/ghclient.py
+  h_f2387f3fa00215 284,296-304,308,313-314,322,325-326,329-330,335-342
+src/guidelines.py
+  h_f2387f3fa00215 53,922-952,964-968
+src/handler.py
+  h_f2387f3fa00215 1198,1275-1276,1291-1298,1381,1391-1393
+src/reviewer.py
+  h_f2387f3fa00215 1160-1162,1326,1329,1403,1414-1419,1600-1603,1932-1935
+src/verifier.py
+  h_f2387f3fa00215 31-44,192,197-198,468-470,597,599-600,643
+src/worktree.py
+  h_f2387f3fa00215 8,350-408
+tests/test_guidelines.py
+  h_f2387f3fa00215 457-475
+tests/test_handler.py
+  h_f2387f3fa00215 206,479-570
+tests/test_high_signal_gate.py
+  h_f2387f3fa00215 546-665
+tests/test_hybrid_regressions.py
+  h_f2387f3fa00215 402,438-479
+tests/test_pr_classifier.py
+  h_f2387f3fa00215 259-298
+tests/test_relax_protocol.py
+  h_f2387f3fa00215 1679-1735
+tests/test_verifier_parallel_and_split.py
+  h_f2387f3fa00215 254-298
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "46b7aa04ffbb3b5cb5259b9371600dfdba8e4cbe",
+  "prompts": {},
+  "humans": {
+    "h_f2387f3fa00215": {
+      "author": "syim@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}
