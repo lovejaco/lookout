@@ -1157,6 +1157,9 @@ def _process_hybrid(c, card, repo_policy: dict):
         for r in (plan.get("reviewers") or [])
         if (r.get("resolved") or {}).get("engine")
     ]
+    lookout_ver = worktree.current_lookout_version()
+    if lookout_ver:
+        meta["lookout_version"] = lookout_ver
     meta["partial_review"] = bool(plan["partial_review"])
     meta["omitted_code_files"] = list(plan.get("omitted_code_files") or [])
     meta["omitted_test_doc_files"] = list(plan.get("omitted_test_doc_files") or [])
@@ -1320,10 +1323,10 @@ def _process_hybrid(c, card, repo_policy: dict):
         "phase": "merge", "phase_started_at": t_merge,
     })
 
-    # M4: Compute exact hunk-level diff since approved head for R5
+    # M4: Compute exact hunk-level diff since my approved head for R5
     post_approval_changed_hunks = None
     has_valid_approval = (
-        (approval_state.get("my_approved") or approval_state.get("other_approved"))
+        bool(approval_state.get("my_approved"))
         and not approval_state.get("revoked")
         and not approval_state.get("fetch_failed")
     )
@@ -1397,7 +1400,7 @@ def _process_hybrid(c, card, repo_policy: dict):
         fp = f["fp"]
         bl = f["blocking_level"]
         is_first_look = bool(f.get("file") and f["file"] in first_look_set)
-        body = _json.dumps({
+        body_obj = {
             "problem": f.get("problem", ""),
             "fix": f.get("fix", ""),
             "evidence": f.get("evidence", ""),
@@ -1408,7 +1411,12 @@ def _process_hybrid(c, card, repo_policy: dict):
             "blocking_level": bl,
             "first_look": is_first_look,
             "source_slots": f.get("source_slots") or [],
-        }, ensure_ascii=False)
+        }
+        if f.get("rule_demoted_from"):
+            body_obj["rule_demoted_from"] = f["rule_demoted_from"]
+        if f.get("rule_demote_reasons"):
+            body_obj["rule_demote_reasons"] = list(f["rule_demote_reasons"])
+        body = _json.dumps(body_obj, ensure_ascii=False)
         if not db.upsert_finding(
             c, card["id"], repo, pr, head, fp,
             title=f.get("title", ""), body=body,
@@ -1589,6 +1597,10 @@ def process(c, card):
     ] if legacy_relax_converge else []
     legacy_relax_skip_all = legacy_relax_converge and bool(legacy_known_hashes) and not legacy_relax_new_or_changed
     meta = _payload(card)
+    lookout_ver = worktree.current_lookout_version()
+    if lookout_ver and meta.get("lookout_version") != lookout_ver:
+        meta["lookout_version"] = lookout_ver
+        _save_payload(c, card["id"], meta)
     engine = card["engine"] or "claude"
     is_doc = policy.get("profile_type") == "doc"
     if is_doc:
@@ -1917,6 +1929,10 @@ def process(c, card):
             "impact": f.get("impact", ""),
             "required_decision": f.get("required_decision", ""),
         }
+        if f.get("rule_demoted_from"):
+            body_dict["rule_demoted_from"] = f["rule_demoted_from"]
+        if f.get("rule_demote_reasons"):
+            body_dict["rule_demote_reasons"] = list(f["rule_demote_reasons"])
         if is_doc:
             rel_out = f.get("_validated_related")
             if rel_out is None:

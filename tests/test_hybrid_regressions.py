@@ -399,7 +399,7 @@ class HybridRegressionsTest(unittest.TestCase):
             pr_view_data = {
                 "state": "OPEN", "isDraft": False, "headRefOid": head_sha,
                 "headRefName": "feat/calc", "reviewDecision": "APPROVED",
-                "reviews": [{"author": {"login": "teammate"}, "state": "APPROVED", "commit": {"oid": approved_sha}}],
+                "reviews": [{"author": {"login": "lovejaco"}, "state": "APPROVED", "commit": {"oid": approved_sha}}],
             }
             with mock.patch.object(ghclient, "pr_view", return_value=pr_view_data), \
                  mock.patch.object(ghclient, "my_login", return_value="lovejaco"), \
@@ -435,6 +435,48 @@ class HybridRegressionsTest(unittest.TestCase):
                 # Line 5 (outside post-approval hunk) demoted to non_blocking; line 20 stays blocking!
                 self.assertEqual(rows["pre-approval-line"], "non_blocking")
                 self.assertEqual(rows["post-approval-line"], "blocking")
+                pre_body = json.loads(
+                    c.execute(
+                        "SELECT body FROM findings WHERE pr_number=? AND fp LIKE '%:pre-approval-line'",
+                        (pr,),
+                    ).fetchone()["body"]
+                )
+                self.assertEqual(pre_body.get("rule_demoted_from"), "blocking")
+                self.assertIn("R5_after_valid_approval", pre_body.get("rule_demote_reasons") or [])
+
+            # Teammate-only approval on the same head must NOT demote line 5 on my independent review.
+            pr_other = 6050
+            card_other = self._create_card(c, repo, pr_other, head_sha, head_ref="")
+            pr_view_other = {
+                "state": "OPEN", "isDraft": False, "headRefOid": head_sha,
+                "headRefName": "feat/calc", "reviewDecision": "APPROVED",
+                "reviews": [{"author": {"login": "teammate"}, "state": "APPROVED", "commit": {"oid": head_sha}}],
+            }
+            with mock.patch.object(ghclient, "pr_view", return_value=pr_view_other), \
+                 mock.patch.object(ghclient, "my_login", return_value="lovejaco"), \
+                 mock.patch.object(ghclient, "pr_author_identity", return_value={"login": "dev", "assignees": []}), \
+                 mock.patch.object(ghclient, "collect_author_replies", return_value=[]), \
+                 mock.patch.object(ghclient, "other_bot_findings", return_value=[]), \
+                 mock.patch.object(prdiff, "fetch", return_value=pr_diff), \
+                 mock.patch.object(worktree, "make_worktree", side_effect=self._make_wt), \
+                 mock.patch.object(worktree, "remove_worktree"), \
+                 mock.patch.object(engines, "run_json", return_value={
+                     "lgtm": False, "summary": "1 finding", "findings": [
+                         {
+                             "file": "src/calc.ts", "line": "5", "rule": "teammate-approved-line",
+                             "blocking_level": "blocking", "evidence_level": "code_verified",
+                             "unverified_assumptions": [], "exit_criteria": "line 5 수정",
+                             "severity": "high", "confidence": "high",
+                             "title": "타인 승인 줄 결함", "evidence": "const l5 = 555;", "problem": "p", "fix": "f",
+                         },
+                     ],
+                 }):
+                reviewer.process(c, card_other)
+                other_row = c.execute(
+                    "SELECT blocking_level FROM findings WHERE pr_number=? AND fp LIKE '%:teammate-approved-line'",
+                    (pr_other,),
+                ).fetchone()
+                self.assertEqual(other_row["blocking_level"], "blocking")
 
         # 2) router.ensure_pr_cards populates head_ref -> branch-based sync works!
         with db.connect() as c:

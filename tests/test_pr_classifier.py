@@ -256,6 +256,46 @@ class PrClassifierTest(unittest.TestCase):
         self.assertEqual(preview["tier"], "light")
         self.assertTrue(preview["tier_reason"].startswith("light("))
 
+    def test_asset_excludes_stories_exemption_svg_and_revert_non_sync(self):
+        # 1) 9 PNG assets + 40 code files: PNGs are excluded so they never cause omitted_code_files / partial_review
+        png_files = [(f"assets/img_{i}.png", [f"Binary {i}"]) for i in range(9)]
+        code_files = [(f"src/mod_{i}.ts", [f"export const v{i} = {i};"]) for i in range(40)]
+        diff_png = _make_diff(png_files + code_files)
+        meta_png = self._classify(diff_png, title="feat: add assets and modules")
+        self.assertEqual(len(meta_png["excluded_files"]), 9)
+        self.assertTrue(all(p.endswith(".png") for p in meta_png["excluded_files"]))
+        self.assertFalse(any(p.endswith(".png") for p in meta_png["changed_files"]))
+
+        # 2) *.stories.* is coverage-exempt, while storyKit / regular modules stay required;
+        #    a stories-only PR still falls back to covering all changed files.
+        self.assertTrue(pr_classifier.is_coverage_exempt("packages/ui/Button.stories.tsx", self.policy))
+        self.assertFalse(pr_classifier.is_coverage_exempt("packages/ui/survey.storyKit.tsx", self.policy))
+        self.assertFalse(pr_classifier.is_coverage_exempt("packages/ui/mock.ts", self.policy))
+        stories_only_diff = _make_diff([("packages/ui/Button.stories.tsx", ["export const Default = {};"])])
+        meta_stories = self._classify(stories_only_diff, title="chore: update story")
+        self.assertEqual(meta_stories["changed_files"], ["packages/ui/Button.stories.tsx"])
+        from src import handler
+        self.assertEqual(
+            handler.coverage_targets_for(meta_stories["changed_files"], self.policy),
+            (["packages/ui/Button.stories.tsx"], False),
+        )
+
+        # 3) SVG files are NOT excluded (scriptable text assets)
+        diff_svg = _make_diff([
+            ("assets/icon.svg", ["<svg></svg>"]),
+            ("src/components/Icon.svg.tsx", ["export const Icon = () => null;"]),
+        ])
+        meta_svg = self._classify(diff_svg, title="feat: svg icons")
+        self.assertEqual(meta_svg["excluded_files"], [])
+        self.assertIn("assets/icon.svg", meta_svg["changed_files"])
+        self.assertIn("src/components/Icon.svg.tsx", meta_svg["changed_files"])
+
+        # 4) Revert title does NOT trigger sync (human_check_only)
+        diff_revert = _make_diff([("src/auth/login.ts", ["export const ok = true;"])])
+        meta_revert = self._classify(diff_revert, title='Revert "feat: auth guard"')
+        self.assertFalse(meta_revert["is_sync_pr"])
+        self.assertNotEqual(meta_revert["tier"], "sync")
+
 
 if __name__ == "__main__":
     unittest.main()

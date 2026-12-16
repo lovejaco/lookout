@@ -302,6 +302,9 @@ def format_model_signature_line(meta: dict | None, card=None) -> str:
         bits.append(f"리뷰 모델: {' · '.join(rev_parts)}")
     if ver_s:
         bits.append(f"검증: {ver_s}")
+    ver_tag = str(m.get("lookout_version") or "").strip()
+    if ver_tag and bits:
+        bits.append(f"Lookout: {ver_tag}")
     if not bits:
         return ""
     return f"<sub>{' | '.join(bits)}</sub>"

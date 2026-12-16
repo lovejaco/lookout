@@ -251,6 +251,51 @@ class VerifierParallelAndSplitTest(unittest.TestCase):
         meta = json.loads(db.get_card(self.c, card["key"])["payload"])
         self.assertNotIn("verify_non_blocking_model", meta)
 
+    def test_rule_demoted_blocking_uses_advanced_verifier_while_plain_nb_uses_base(self):
+        engines.save_auto_pool(self.c, {
+            "claude": {"enabled": False, "weight": 0},
+            "codex": {"enabled": True, "weight": 6},
+            "agy": {"enabled": False, "weight": 0},
+        })
+        self.assertIsNotNone(engines.save_review_defaults(self.c, {
+            "engine": "auto",
+            "codex": {"model": "gpt-5.3-codex", "effort": "medium"},
+        }))
+        self.assertIsNotNone(engines.save_advanced_models(self.c, {
+            "codex": {"enabled": True, "model": "gpt-6.2-sol", "effort": "high"},
+        }))
+        card = self._card(engine="auto")
+        # R3-demoted finding has blocking_level='non_blocking' but rule_demoted_from='blocking'
+        r3_body = {
+            "file": ANCHOR, "line": "2", "rule": "r3-nb",
+            "blocking_level": "non_blocking", "severity": "high", "confidence": "high",
+            "evidence_level": "code_verified", "title": "R3-DEMOTED-ITEM",
+            "evidence": "check();", "problem": "Problem for r3-nb", "fix": "Fix for r3-nb",
+            "exit_criteria": "Exit criteria for r3-nb",
+            "rule_demoted_from": "blocking", "rule_demote_reasons": ["R3_outside_diff_hunk"],
+        }
+        self.assertTrue(db.upsert_finding(
+            self.c, card["id"], REPO, PR, HEAD, "r3-nb", "R3-DEMOTED-ITEM",
+            json.dumps(r3_body, ensure_ascii=False), ANCHOR, "2",
+            "high", "high", "pending_verify", blocking_level="non_blocking",
+        ))
+        self._add_finding(card, "plain-nb", level="non_blocking", title="PLAIN-NB-ITEM")
+
+        recorded = {}
+        lock = threading.Lock()
+
+        def _run_json(prompt, engine="claude", **kw):
+            fp = "r3-nb" if "Problem for r3-nb" in prompt else "plain-nb"
+            with lock:
+                recorded[fp] = (engine, kw.get("model"), kw.get("effort"))
+            return {"confirmed": True, "signal_score": 78, "harm_class": "functional"}
+
+        with mock.patch.object(engines, "run_json", side_effect=_run_json):
+            verifier.process(self.c, card)
+
+        self.assertEqual(recorded["r3-nb"], ("codex", "gpt-6.2-sol", "high"))
+        self.assertEqual(recorded["plain-nb"], ("codex", "gpt-5.3-codex", "medium"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -543,6 +543,126 @@ class HighSignalGateTest(unittest.TestCase):
         )
         self.assertEqual(syn["findings"][0]["file"], "src/z_auth.ts")
 
+    def test_verify_prompt_injects_signal_gate_policy_without_placeholders(self):
+        base_tokens = {
+            "REPO": "zigbang/zigbang-client", "PR": 10606, "HEAD": "abc123", "MERGE_BASE": "base123",
+            "FILE": "PinPoint.ts", "LINE": "106", "BLOCKING_LEVEL": "non_blocking",
+            "EVIDENCE_LEVEL": "code_verified", "UNVERIFIED_ASSUMPTIONS": "[]",
+            "EXIT_CRITERIA": "fix it", "REGRESSION_RISK": "",
+            "TITLE": "IDFV 노출", "PROBLEM": "p", "FIX": "f", "DIFF": "+x",
+            "FILES": "- PinPoint.ts", "PRIOR_FINDINGS": "(없음)", "AUTHOR_NOTES": "(없음)",
+        }
+        # 1) Enabled default policy (70 / 85)
+        out_enabled = guidelines.assemble_verify_prompt(self.policy, tokens=base_tokens)
+        self.assertIn("활성 (`reject_below: 70`, `blocking_min: 85`)", out_enabled["prompt"])
+        self.assertIn("`confirmed: true`", out_enabled["prompt"])
+        self.assertIn("기각·감점 근거는 직접 연 `파일:행`으로 적는다.", out_enabled["prompt"])
+        self.assertNotIn("allow_verifier_demote: true", out_enabled["prompt"])
+        self.assertEqual(guidelines._PLACEHOLDER_RE.findall(out_enabled["prompt"]), [])
+
+        # 2) Disabled policy
+        pol_off = copy.deepcopy(self.policy)
+        pol_off["signal_gate"] = {"enabled": False, "reject_below": 70, "blocking_min": 85}
+        out_off = guidelines.assemble_verify_prompt(pol_off, tokens=base_tokens)
+        self.assertIn("비활성 (`signal_gate.enabled: false`)", out_off["prompt"])
+        self.assertEqual(guidelines._PLACEHOLDER_RE.findall(out_off["prompt"]), [])
+
+        # 3) reject_below == 0
+        pol_zero = copy.deepcopy(self.policy)
+        pol_zero["signal_gate"] = {"enabled": True, "reject_below": 0, "blocking_min": 85}
+        out_zero = guidelines.assemble_verify_prompt(pol_zero, tokens=base_tokens)
+        self.assertIn("저실익 점수 기각 없음(`reject_below: 0`)", out_zero["prompt"])
+        self.assertEqual(guidelines._PLACEHOLDER_RE.findall(out_zero["prompt"]), [])
+
+    def test_f607_high_harm_confirmed_low_score_protected_and_functional_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            config.CFG, {"db_path": os.path.join(tmp, "test.sqlite")}
+        ):
+            db.init()
+            with db.connect() as c:
+                cid = db.upsert_card(c, "o/r#10606", "review", "o/r", 10606, "verifying", "abc", "main", payload={})
+                card = {"id": cid, "key": "o/r#10606"}
+                # F607 case: security_privacy 66 + confirmed: true + non_blocking -> protected (confirmed)
+                db.upsert_finding(c, cid, "o/r", 10606, "abc", "fp-sec", "IDFV 노출", "{}", "PinPoint.ts", "106",
+                                  "high", "high", "pending_verify", blocking_level="non_blocking")
+                f_sec = db.findings_for_card(c, cid, status="pending_verify")[0]
+                verifier._apply_verify_result(
+                    c, card,
+                    dict(finding=f_sec, detail={}, engine="claude", opts={}, blocking_level="non_blocking"),
+                    dict(confirmed=True, signal_score=66, harm_class="security_privacy", reason="실재"),
+                    0.1, hybrid=True, done_count=1, total=2, item_durs=[], gpolicy=self.policy,
+                )
+                row_sec = c.execute("SELECT status, blocking_level FROM findings WHERE fp='fp-sec'").fetchone()
+                self.assertEqual(tuple(row_sec), ("confirmed", "non_blocking"))
+
+                # Functional 52 + confirmed: true -> signal_gate_rejected_low_signal
+                db.upsert_finding(c, cid, "o/r", 10606, "abc", "fp-fn", "저실익", "{}", "a.ts", "10",
+                                  "medium", "high", "pending_verify", blocking_level="non_blocking")
+                f_fn = db.findings_for_card(c, cid, status="pending_verify")[0]
+                verifier._apply_verify_result(
+                    c, card,
+                    dict(finding=f_fn, detail={}, engine="claude", opts={}, blocking_level="non_blocking"),
+                    dict(confirmed=True, signal_score=52, harm_class="functional", reason="저실익"),
+                    0.1, hybrid=True, done_count=2, total=2, item_durs=[], gpolicy=self.policy,
+                )
+                row_fn = c.execute("SELECT status, body FROM findings WHERE fp='fp-fn'").fetchone()
+                self.assertEqual(row_fn["status"], "rejected")
+                self.assertEqual(json.loads(row_fn["body"]).get("rejected_reason"), "signal_gate_rejected_low_signal")
+
+    def test_rule_demoted_provenance_cap_priority_sticky_and_commenter_label(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            config.CFG, {"db_path": os.path.join(tmp, "test.sqlite")}
+        ):
+            db.init()
+            with db.connect() as c:
+                cid = db.upsert_card(c, "o/r#1", "review", "o/r", 1, "verifying", "abc", "main", payload={})
+                card = {"id": cid, "key": "o/r#1"}
+                # Cap ordering: high_harm (0) > unclassified verifier demote (1) > rule_demoted (2) > plain (3)
+                rows_spec = [
+                    ("fp-plain", {"harm_class": "functional", "signal_score": 84}),
+                    ("fp-rule", {"harm_class": "functional", "signal_score": 72,
+                                 "rule_demoted_from": "blocking", "rule_demote_reasons": ["R3_outside_diff_hunk"]}),
+                    ("fp-sec", {"harm_class": "security_privacy", "signal_score": 70}),
+                ]
+                for fp, body in rows_spec:
+                    db.upsert_finding(c, cid, "o/r", 1, "abc", fp, fp, json.dumps(body, ensure_ascii=False),
+                                      "a.ts", "10", "high", "high", "confirmed", blocking_level="non_blocking")
+                # cap=2 drops plain (even with higher score 84) while keeping sec + rule_demoted
+                self.assertEqual(
+                    verifier._enforce_post_verify_non_blocking_cap(c, card, {"budgets": {"max_non_blocking_findings": 2}}),
+                    ["fp-plain"],
+                )
+                # cap=1 drops rule_demoted while keeping high_harm sec
+                self.assertEqual(
+                    verifier._enforce_post_verify_non_blocking_cap(c, card, {"budgets": {"max_non_blocking_findings": 1}}),
+                    ["fp-rule"],
+                )
+
+                # commenter does NOT render verifier-demote wording for rule_demoted_from
+                rule_row = c.execute("SELECT * FROM findings WHERE fp='fp-rule'").fetchone()
+                rendered = commenter._hybrid_non_blocking_item(rule_row, "o/r", "abc")
+                self.assertNotIn("비차단 전환 사유", rendered)
+                self.assertNotIn("검증자 강등", rendered)
+
+                # revalidate_finding stays sticky when only rule_demoted_from / rule_demote_reasons differ
+                db.upsert_finding(
+                    c, cid, "o/r", 1, "abc", "fp-sticky", "제목",
+                    json.dumps({"problem": "p", "fix": "f", "evidence": "e"}, ensure_ascii=False),
+                    "a.ts", "10", "high", "high", "dismissed", blocking_level="non_blocking",
+                )
+                prev = db.revalidate_finding(
+                    c, cid, "o/r", 1, "def", "fp-sticky", "제목",
+                    json.dumps({
+                        "problem": "p", "fix": "f", "evidence": "e",
+                        "rule_demoted_from": "blocking",
+                        "rule_demote_reasons": ["R3_outside_diff_hunk"],
+                    }, ensure_ascii=False),
+                    "a.ts", "10", "high", "high",
+                )
+                self.assertEqual(prev, "sticky")
+                sticky_row = c.execute("SELECT status FROM findings WHERE fp='fp-sticky'").fetchone()
+                self.assertEqual(sticky_row["status"], "dismissed")
+
 
 if __name__ == "__main__":
     unittest.main()

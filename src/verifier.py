@@ -28,6 +28,20 @@ def _verify_concurrency(total: int) -> int:
 def _finding_level(f) -> str:
     return ((f["blocking_level"] if "blocking_level" in f.keys() else None) or "blocking")
 
+
+def _is_rule_demoted_from_blocking(f, detail: dict | None = None) -> bool:
+    if detail is None:
+        try:
+            raw = f["body"] if "body" in f.keys() else ""
+            detail = json.loads(raw) if raw else {}
+        except (ValueError, KeyError, TypeError):
+            detail = {}
+    return isinstance(detail, dict) and detail.get("rule_demoted_from") == "blocking"
+
+
+def _uses_advanced_verifier(f, detail: dict | None = None) -> bool:
+    return _finding_level(f) == "blocking" or _is_rule_demoted_from_blocking(f, detail)
+
 _PUBLIC_DEMOTE_REASONS = {
     "platform_runtime_assumption": "플랫폼이나 실행 환경에 따라 달라지는 동작입니다.",
     "base_unexpanded": "기존 동작이며 이번 변경으로 영향이 확대된 근거가 없습니다.",
@@ -175,11 +189,13 @@ def _enforce_post_verify_non_blocking_cap(c, card, gpolicy: dict | None, *, cand
         sc_val = sc if (type(sc) is int and 0 <= sc <= 100) else 75
         harm = str(det.get("harm_class") or "").strip().lower()
         # Preserve the gate's safety ordering within the configured publication budget.
-        protection = 2
+        protection = 3
         if harm in HIGH_HARM_CLASSES:
             protection = 0
         elif harm not in VALID_HARM_CLASSES and det.get("demoted_from") == "blocking":
             protection = 1
+        elif det.get("rule_demoted_from") == "blocking":
+            protection = 2
         parsed.append(((protection, sev_r, -sc_val, int(f["id"])), f, det))
     parsed.sort(key=lambda item: item[0])
 
@@ -449,9 +465,9 @@ def process(c, card):
         meta = json.loads(current["payload"] or "{}")
         merge_base = prdiff.merge_base_for_head(meta, head, current["base_sha"] or "HEAD")
         gpolicy = review_store.attempt_guidelines(c, card) or guidelines.load_policy()
-        # blocking은 advanced(high), non_blocking/nit은 표준(base) 모델로 분리해 검증한다
-        has_blocking = any(_finding_level(f) == "blocking" for f in pending)
-        has_non_blocking = any(_finding_level(f) != "blocking" for f in pending)
+        # blocking과 규칙 강등(R3/R5 등) blocking 후보는 advanced(high), 일반 non_blocking/nit은 표준(base) 모델로 검증한다
+        has_blocking = any(_uses_advanced_verifier(f) for f in pending)
+        has_non_blocking = any(not _uses_advanced_verifier(f) for f in pending)
         single_eng, single_opts = engines.single_engine_spec(c, card)
         if single_eng:
             # 단일 엔진 고정: 사용자가 고른 모델 1개(기본 또는 고급)로 검증한다
@@ -578,10 +594,10 @@ def process(c, card):
         else:
             wt = worktree.make_worktree(repo, pr, head, engine)
 
-        # blocking 항목을 먼저 배치하고, 모든 프롬프트·모델 스펙을 메인 스레드에서 사전 준비한다
+        # blocking·규칙 강등 blocking 항목을 먼저 배치하고, 모든 프롬프트·모델 스펙을 메인 스레드에서 사전 준비한다
         ordered_pending = (
-            [f for f in pending if _finding_level(f) == "blocking"]
-            + [f for f in pending if _finding_level(f) != "blocking"]
+            [f for f in pending if _uses_advanced_verifier(f)]
+            + [f for f in pending if not _uses_advanced_verifier(f)]
         ) if hybrid else list(pending)
         work_items: list[dict] = []
         for f in ordered_pending:
@@ -624,7 +640,7 @@ def process(c, card):
                 prompt = v_prompt["prompt"]
                 item_engine, item_opts = (
                     (blocking_spec or (engine, opts))
-                    if cur_bl == "blocking"
+                    if _uses_advanced_verifier(f, detail)
                     else (non_blocking_spec or (engine, opts))
                 )
             else:

@@ -26,3 +26,5 @@
   ]
 }
 ```
+
+> 참고: `file:line`이 PR diff hunk 밖이면 코드 게이트(R3)가 자동으로 `non_blocking`으로 강등한다. 이번 PR이 바꾼 공용 계약·열거형·가드 때문에 미변경 형제 분기나 소비처가 깨지면 PR diff에서 계약을 바꾼 공유 심볼·정의 행을 앵커(`file`, `line`)로 고정하고, 영향받는 소비처 `파일:행`은 `problem`과 `exit_criteria`에 함께 적는다.

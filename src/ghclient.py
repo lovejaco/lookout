@@ -281,7 +281,7 @@ def approval_state_from_pr_view(info: dict | None, *, my_login_fn=None) -> dict:
     decision = str(info.get("reviewDecision") or "").strip().upper()
 
     # Track latest decisive review state per reviewer login (chronological order from GitHub)
-    latest_by_reviewer: dict[str, tuple[str, str]] = {}
+    latest_by_reviewer: dict[str, tuple[str, str, str]] = {}
     for rev in reviews:
         if not isinstance(rev, dict):
             continue
@@ -293,19 +293,25 @@ def approval_state_from_pr_view(info: dict | None, *, my_login_fn=None) -> dict:
             continue
         commit = rev.get("commit")
         oid = str(commit.get("oid") or "") if isinstance(commit, dict) else ""
-        latest_by_reviewer[login] = (state, oid)
+        submitted_at = str(rev.get("submittedAt") or rev.get("submitted_at") or "")
+        latest_by_reviewer[login] = (state, oid, submitted_at)
 
-    active_approvals = [(login, oid) for login, (st, oid) in latest_by_reviewer.items() if st == "APPROVED"]
-    has_changes_requested = any(st == "CHANGES_REQUESTED" for st, _ in latest_by_reviewer.values())
+    active_approvals = [
+        (login, oid, submitted_at)
+        for login, (st, oid, submitted_at) in latest_by_reviewer.items()
+        if st == "APPROVED"
+    ]
+    has_changes_requested = any(st == "CHANGES_REQUESTED" for st, _, _ in latest_by_reviewer.values())
     revoked = (
         (decision == "CHANGES_REQUESTED")
         or has_changes_requested
-        or (not active_approvals and any(st == "DISMISSED" for st, _ in latest_by_reviewer.values()))
+        or (not active_approvals and any(st == "DISMISSED" for st, _, _ in latest_by_reviewer.values()))
     )
 
     my_approved = False
     other_approved = False
-    approved_head_sha = ""
+    my_approved_oid = ""
+    other_oids: list[tuple[str, str, str]] = []
     if active_approvals:
         me = ""
         try:
@@ -313,16 +319,26 @@ def approval_state_from_pr_view(info: dict | None, *, my_login_fn=None) -> dict:
             me = (fn() or "").strip().lower()
         except Exception:  # noqa: BLE001
             me = ""
-        for login, oid in active_approvals:
+        for login, oid, submitted_at in active_approvals:
             if me and login == me:
                 my_approved = True
+                if oid:
+                    my_approved_oid = oid
             else:
                 other_approved = True
-            if oid:
-                approved_head_sha = oid
+                if oid:
+                    other_oids.append((submitted_at, oid, login))
     elif decision == "APPROVED":
         # reviewDecision says APPROVED even if reviews array wasn't provided (e.g. minimal mock)
         other_approved = True
+
+    if my_approved:
+        approved_head_sha = my_approved_oid
+    elif other_oids:
+        # Order-independent fallback for non-R5 callers inspecting other approvals.
+        approved_head_sha = max(other_oids)[1]
+    else:
+        approved_head_sha = ""
 
     return {
         "my_approved": my_approved,

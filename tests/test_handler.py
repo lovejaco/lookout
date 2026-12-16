@@ -203,7 +203,7 @@ class HandlerTest(unittest.TestCase):
     def test_code_demotion_rules_r1_to_r5(self):
         plan, _ = self._plan(
             AUTH_DIFF,
-            approval_state={"other_approved": True, "approved_head_sha": "old"},
+            approval_state={"my_approved": True, "approved_head_sha": "old"},
         )
         valid_base = {
             "file": "src/auth/session.ts",
@@ -475,6 +475,98 @@ class HandlerTest(unittest.TestCase):
         self.assertEqual(verdicts["fp:retract"]["action"], "dismiss_pending")
         self.assertEqual(verdicts["fp:retract"]["evidence"], "자체 철회")
         self.assertEqual(verdicts["fp:split"]["action"], "unresolved")
+
+    def test_r5_applies_only_to_my_approval_and_approval_state_is_order_independent(self):
+        from src import ghclient
+
+        valid_finding = {
+            "file": "src/auth/session.ts", "line": "11", "rule": "idfv-url",
+            "blocking_level": "blocking", "severity": "high", "confidence": "high",
+            "evidence_level": "code_verified", "unverified_assumptions": [],
+            "exit_criteria": "ZED URL에서 idfv 제외",
+            "title": "IDFV 노출", "evidence": "const token = refreshToken();",
+            "problem": "p", "fix": "f",
+        }
+        # Other reviewer approval on the same head must NOT trigger R5 on my independent review.
+        plan_other, _ = self._plan(
+            AUTH_DIFF,
+            approval_state={"my_approved": False, "other_approved": True, "approved_head_sha": "old"},
+        )
+        syn_other = handler.synthesize_review(
+            self.policy, plan_other,
+            {"primary": {"findings": [valid_finding]}, "adversarial": {"findings": []}},
+            raw_diff=AUTH_DIFF,
+            post_approval_changed_files=set(),
+        )
+        self.assertEqual(syn_other["findings"][0]["blocking_level"], "blocking")
+        self.assertEqual(syn_other["demotions"], [])
+
+        # My approval triggers R5 on untouched line, but keeps blocking on post-approval changed hunk.
+        plan_mine, _ = self._plan(
+            AUTH_DIFF,
+            approval_state={"my_approved": True, "other_approved": False, "approved_head_sha": "old"},
+        )
+        syn_untouched = handler.synthesize_review(
+            self.policy, plan_mine,
+            {"primary": {"findings": [valid_finding]}, "adversarial": {"findings": []}},
+            raw_diff=AUTH_DIFF,
+            post_approval_changed_hunks={},
+        )
+        self.assertEqual(syn_untouched["findings"][0]["blocking_level"], "non_blocking")
+        self.assertEqual(syn_untouched["findings"][0].get("rule_demoted_from"), "blocking")
+        self.assertIn("R5_after_valid_approval", syn_untouched["findings"][0].get("rule_demote_reasons") or [])
+
+        syn_changed = handler.synthesize_review(
+            self.policy, plan_mine,
+            {"primary": {"findings": [valid_finding]}, "adversarial": {"findings": []}},
+            raw_diff=AUTH_DIFF,
+            post_approval_changed_hunks={"src/auth/session.ts": [(10, 12)]},
+        )
+        self.assertEqual(syn_changed["findings"][0]["blocking_level"], "blocking")
+        self.assertNotIn("rule_demoted_from", syn_changed["findings"][0])
+
+        # approval_state_from_pr_view pins approved_head_sha to my latest oid regardless of order.
+        r_me = {"author": {"login": "lovejaco"}, "state": "APPROVED", "commit": {"oid": "a" * 40}, "submittedAt": "2026-12-16T01:00:00Z"}
+        r_teammate = {"author": {"login": "teammate"}, "state": "APPROVED", "commit": {"oid": "b" * 40}, "submittedAt": "2026-12-16T02:00:00Z"}
+        st_1 = ghclient.approval_state_from_pr_view({"reviews": [r_me, r_teammate]}, my_login_fn=lambda: "lovejaco")
+        st_2 = ghclient.approval_state_from_pr_view({"reviews": [r_teammate, r_me]}, my_login_fn=lambda: "lovejaco")
+        self.assertEqual(st_1["approved_head_sha"], "a" * 40)
+        self.assertEqual(st_2["approved_head_sha"], "a" * 40)
+
+        # Two other reviewers in either order produce identical deterministic approved_head_sha.
+        r_a = {"author": {"login": "alice"}, "state": "APPROVED", "commit": {"oid": "1" * 40}, "submittedAt": "2026-12-16T01:00:00Z"}
+        r_b = {"author": {"login": "bob"}, "state": "APPROVED", "commit": {"oid": "2" * 40}, "submittedAt": "2026-12-16T02:00:00Z"}
+        st_ab = ghclient.approval_state_from_pr_view({"reviews": [r_a, r_b]}, my_login_fn=lambda: "lovejaco")
+        st_ba = ghclient.approval_state_from_pr_view({"reviews": [r_b, r_a]}, my_login_fn=lambda: "lovejaco")
+        self.assertEqual(st_ab["approved_head_sha"], st_ba["approved_head_sha"])
+        self.assertEqual(st_ab["approved_head_sha"], "2" * 40)
+
+        # Fallback when reviews array is absent but reviewDecision == APPROVED.
+        st_min = ghclient.approval_state_from_pr_view({"reviewDecision": "APPROVED"}, my_login_fn=lambda: "lovejaco")
+        self.assertFalse(st_min["my_approved"])
+        self.assertTrue(st_min["other_approved"])
+        self.assertEqual(st_min["approved_head_sha"], "")
+
+    def test_r3_demotion_records_provenance_and_preserves_across_exact_fp_merge(self):
+        plan, _ = self._plan(AUTH_DIFF)
+        f_plain_nb = {
+            "file": "src/auth/session.ts", "line": "999", "rule": "sibling-gap",
+            "blocking_level": "non_blocking", "severity": "high", "confidence": "high",
+            "evidence_level": "code_verified", "unverified_assumptions": [],
+            "exit_criteria": "형제 경로 보완", "title": "형제 누락",
+            "evidence": "reset();", "problem": "p", "fix": "f",
+        }
+        f_r3_demoted = {**f_plain_nb, "blocking_level": "blocking"}
+        syn = handler.synthesize_review(
+            self.policy, plan,
+            {"primary": {"findings": [f_plain_nb]}, "adversarial": {"findings": [f_r3_demoted]}},
+            raw_diff=AUTH_DIFF,
+        )
+        self.assertEqual(len(syn["findings"]), 1)
+        f = syn["findings"][0]
+        self.assertEqual(f["blocking_level"], "non_blocking")
+        self.assertEqual(f.get("rule_demoted_from"), "blocking")
+        self.assertIn("R3_outside_diff_hunk", f.get("rule_demote_reasons") or [])
 
 
 if __name__ == "__main__":

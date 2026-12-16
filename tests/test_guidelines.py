@@ -454,6 +454,25 @@ class GuidelinesTest(unittest.TestCase):
         self.assertIn("명시되지 않은 기능·비기능 요구사항", verify_md)
         self.assertIn("과도한 엣지케이스", verify_md)
 
+    def test_sibling_symmetry_and_r3_anchoring_guidance_in_review_prompt(self):
+        out = guidelines.assemble_review_prompt(
+            self.policy,
+            engine="claude",
+            pr_types=["logic_state_async"],
+            context_tokens=_sample_context(),
+        )
+        self.assertIn("형제 분기", out["prompt"])
+        self.assertIn("기존 하드코딩 소비처", out["prompt"])
+        self.assertIn("코드 게이트(R3)", out["prompt"])
+        self.assertIn("내가 유효 승인한 PR", out["prompt"])
+        self.assertEqual(guidelines._PLACEHOLDER_RE.findall(out["prompt"]), [])
+        # output-schema R3 runtime note must NOT leak into portable bundles
+        portable = guidelines.export_agent_bundle(
+            self.policy, fmt="rules", role="reviewer", target="generic", domains="all", out_path=None,
+        )
+        self.assertNotIn("코드 게이트(R3)", portable["content"])
+        self.assertEqual(guidelines._PLACEHOLDER_RE.findall(portable["content"]), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1195,7 +1195,7 @@ def _apply_demotion_rules(
 
     if level == "blocking":
         has_valid_approval = (
-            (approval_state.get("my_approved") or approval_state.get("other_approved"))
+            bool(approval_state.get("my_approved"))
             and not approval_state.get("revoked")
             and not approval_state.get("fetch_failed")
         )
@@ -1272,6 +1272,8 @@ def _carry_higher_blocking_level(keeper: dict, dropper: dict) -> dict | None:
     d_lvl = dropper["blocking_level"]
     if _BL_RANK.get(d_lvl, 1) < _BL_RANK.get(k_lvl, 1):
         keeper["blocking_level"] = d_lvl
+        keeper.pop("rule_demoted_from", None)
+        keeper.pop("rule_demote_reasons", None)
         keeper["regression_risk"] = dropper.get("regression_risk") or ""
         for field in (
             "line", "severity", "confidence", "evidence", "problem", "fix",
@@ -1286,8 +1288,14 @@ def _carry_higher_blocking_level(keeper: dict, dropper: dict) -> dict | None:
             "carried_from_slot": dropper["source_slots"][0] if dropper.get("source_slots") else "",
             "reason": "merge_level_carry",
         }
-    if k_lvl == d_lvl and not keeper.get("regression_risk"):
-        keeper["regression_risk"] = dropper.get("regression_risk") or ""
+    if k_lvl == d_lvl:
+        if not keeper.get("regression_risk"):
+            keeper["regression_risk"] = dropper.get("regression_risk") or ""
+        if (k_lvl == "non_blocking" and dropper.get("rule_demoted_from") == "blocking"
+                and not keeper.get("rule_demoted_from")):
+            keeper["rule_demoted_from"] = "blocking"
+            if dropper.get("rule_demote_reasons"):
+                keeper["rule_demote_reasons"] = list(dropper["rule_demote_reasons"])
     return None
 
 
@@ -1370,6 +1378,7 @@ def synthesize_review(
                     rejected.append({"fp": fp, "slot": slot, "reason": "out_of_converge_scope"})
                     continue
 
+            raw_bl = str(cand.get("blocking_level_raw", raw_f.get("blocking_level")) or "").strip().lower()
             level, demote_reasons = _apply_demotion_rules(
                 cand,
                 hunks_by_file=hunks_by_file,
@@ -1379,6 +1388,9 @@ def synthesize_review(
             )
             cand["blocking_level"] = level
             if demote_reasons:
+                if raw_bl == "blocking" and level == "non_blocking":
+                    cand["rule_demoted_from"] = "blocking"
+                    cand["rule_demote_reasons"] = list(demote_reasons)
                 demotions.append({
                     "fp": fp,
                     "slot": slot,

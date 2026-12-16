@@ -1676,6 +1676,63 @@ class RelaxProtocolPhase1Test(unittest.TestCase):
         self.assertIn(sig, legacy)
         self.assertNotIn("<sub>", commenter.render_bundle([AUTHOR_LOGIN], []))
 
+    def test_lookout_version_signature_format_and_git_detection(self):
+        import subprocess
+        from src import worktree
+
+        meta = {
+            "hybrid_reviewer_models": [
+                {"slot": "primary", "engine": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+            ],
+            "verify_model": {"engine": "claude", "model": "claude-opus-5-5", "effort": "medium"},
+            "lookout_version": "fork-926af08",
+        }
+        self.assertEqual(
+            commenter.format_model_signature_line(meta),
+            "<sub>리뷰 모델: codex/gpt-6.2-sol (high) | 검증: claude/claude-opus-5-5 (medium) | Lookout: fork-926af08</sub>",
+        )
+        # lookout_version alone without model/verify bits must not emit a malformed <sub> footer
+        self.assertEqual(commenter.format_model_signature_line({"lookout_version": "fork-926af08"}), "")
+
+        # Real local git repo tests: origin canonical vs fork upstream vs fork-named origin
+        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+        with tempfile.TemporaryDirectory() as tmp:
+            # Non-git directory fails safely to ""
+            self.assertEqual(worktree.detect_lookout_version(tmp), "")
+
+            origin_bare = os.path.join(tmp, "origin.git")
+            fork_bare = os.path.join(tmp, "fork.git")
+            subprocess.run(["git", "init", "--bare", "-q", origin_bare], check=True, env=env)
+            subprocess.run(["git", "init", "--bare", "-q", fork_bare], check=True, env=env)
+
+            wt_dir = os.path.join(tmp, "wt")
+            subprocess.run(["git", "init", "-q", "-b", "main", wt_dir], check=True, env=env)
+            Path(wt_dir, "a.txt").write_text("v1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", wt_dir, "add", "."], check=True, env=env)
+            subprocess.run(["git", "-C", wt_dir, "commit", "-q", "-m", "init"], check=True, env=env)
+            sha7 = subprocess.check_output(
+                ["git", "-C", wt_dir, "rev-parse", "--short=7", "HEAD"], text=True,
+            ).strip()[:7].lower()
+
+            # 1) upstream tracks fork/dev -> fork-<sha7>
+            subprocess.run(["git", "-C", wt_dir, "remote", "add", "origin", "https://github.com/Jinwoong-Hwang/lookout.git"], check=True, env=env)
+            subprocess.run(["git", "-C", wt_dir, "remote", "add", "fork", fork_bare], check=True, env=env)
+            subprocess.run(["git", "-C", wt_dir, "checkout", "-q", "-b", "dev"], check=True, env=env)
+            subprocess.run(["git", "-C", wt_dir, "push", "-q", "-u", "fork", "dev"], check=True, env=env)
+            self.assertEqual(worktree.detect_lookout_version(wt_dir), f"fork-{sha7}")
+
+            # 2) upstream tracks origin/main with canonical Jinwoong-Hwang/lookout URL -> origin-<sha7>
+            subprocess.run(["git", "-C", wt_dir, "checkout", "-q", "main"], check=True, env=env)
+            subprocess.run(["git", "-C", wt_dir, "remote", "set-url", "origin", origin_bare], check=True, env=env)
+            subprocess.run(["git", "-C", wt_dir, "push", "-q", "-u", "origin", "main"], check=True, env=env)
+            subprocess.run(["git", "-C", wt_dir, "remote", "set-url", "origin", "https://github.com/Jinwoong-Hwang/lookout.git"], check=True, env=env)
+            self.assertEqual(worktree.detect_lookout_version(wt_dir), f"origin-{sha7}")
+
+            # 3) upstream tracks origin/main but origin URL is a personal fork -> fork-<sha7>
+            subprocess.run(["git", "-C", wt_dir, "remote", "set-url", "origin", "https://github.com/lovejaco/lookout.git"], check=True, env=env)
+            self.assertEqual(worktree.detect_lookout_version(wt_dir), f"fork-{sha7}")
+
     def test_non_blocking_closure_input_only_prompt_adaptation_fallback_and_single_line_err(self):
         """Regression (#10577/#1299/#1349/#9965): input_only closure adapts tool directive,
         retries once with tools enabled if Claude emits raw `<invoke>` XML, and formats

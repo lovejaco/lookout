@@ -5,6 +5,7 @@ store across worktrees. PR head (incl. forks) is fetched via refs/pull/<n>/head.
 The worktree is detached and NEVER pushed; target code is read-only.
 """
 import base64
+import functools
 import hashlib
 import os
 import re
@@ -346,3 +347,62 @@ def gc_repos():
             if wl.stdout.count("worktree ") > 1:
                 continue
             _git(rd, "gc", "--prune=now", "--quiet", check=False, timeout=1200)
+
+
+_CANONICAL_LOOKOUT_REPO_RE = re.compile(r"[:/]jinwoong-hwang/lookout(?:\.git)?$", re.IGNORECASE)
+_SHORT_SHA_RE = re.compile(r"^[0-9a-f]{7,}$", re.IGNORECASE)
+
+
+def _git_quick(repo_dir: str, *args: str) -> tuple[int, str]:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", repo_dir, *args],
+            capture_output=True, text=True, timeout=5,
+        )
+        return proc.returncode, (proc.stdout or "").strip()
+    except (OSError, subprocess.SubprocessError):
+        return 1, ""
+
+
+def detect_lookout_version(repo_dir: str | None = None) -> str:
+    """Return '<fork|origin>-<sha7>' for the running Lookout worktree, or '' on error."""
+    target = repo_dir or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    rc, sha_raw = _git_quick(target, "rev-parse", "--short=7", "HEAD")
+    if rc != 0 or not _SHORT_SHA_RE.match(sha_raw):
+        return ""
+    sha7 = sha_raw[:7].lower()
+
+    def remote_url(name: str) -> str:
+        r_rc, url = _git_quick(target, "remote", "get-url", name)
+        return url if r_rc == 0 else ""
+
+    def is_canonical(url: str) -> bool:
+        return bool(_CANONICAL_LOOKOUT_REPO_RE.search((url or "").strip()))
+
+    u_rc, upstream = _git_quick(target, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+    if u_rc == 0 and "/" in upstream:
+        remote = upstream.split("/", 1)[0]
+        if remote == "fork":
+            kind = "fork"
+        else:
+            url = remote_url(remote)
+            if url:
+                kind = "origin" if is_canonical(url) else "fork"
+            else:
+                kind = "origin" if remote == "origin" else "fork"
+    else:
+        origin_url = remote_url("origin")
+        if origin_url and not is_canonical(origin_url):
+            kind = "fork"
+        elif remote_url("fork"):
+            anc_rc, _ = _git_quick(target, "merge-base", "--is-ancestor", "HEAD", "origin/main")
+            kind = "origin" if anc_rc == 0 else "fork"
+        else:
+            kind = "origin"
+    return f"{kind}-{sha7}"
+
+
+@functools.lru_cache(maxsize=1)
+def current_lookout_version() -> str:
+    """Process-cached Lookout runtime version tag ('fork-<sha7>' or 'origin-<sha7>')."""
+    return detect_lookout_version()
