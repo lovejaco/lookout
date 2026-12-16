@@ -1,5 +1,6 @@
 import json
 import unittest
+from unittest import mock
 
 from src import claude_runner
 
@@ -77,3 +78,47 @@ class ParseObjTest(unittest.TestCase):
     def test_fenced_array_reply(self):
         out = claude_runner.parse_obj('```json\n[{"verdict": "CONTINUE"}]\n```')
         self.assertEqual(out["verdict"], "CONTINUE")
+
+
+class ClaudeRunnerIsolationTest(unittest.TestCase):
+    """헤드리스 리뷰에서 Claude Code 내장 ReportFindings 등 비허용 도구·훅·MCP 노출을 차단한다."""
+
+    def test_readonly_review_whitelists_tools_and_isolates_settings(self):
+        captured = {}
+
+        def _fake_run(args, **kwargs):
+            captured["args"] = list(args)
+            captured["kwargs"] = dict(kwargs)
+            return mock.MagicMock(returncode=0, stdout='{"result": "{\\"lgtm\\": true, \\"findings\\": []}"}', stderr="")
+
+        with mock.patch.object(claude_runner.subprocess, "run", side_effect=_fake_run):
+            out = claude_runner.run("review this PR", cwd="/tmp", model="claude-sonnet-5-5", effort="medium")
+
+        self.assertEqual(json.loads(out), {"lgtm": True, "findings": []})
+        argv = captured["args"]
+        self.assertIn("--tools", argv)
+        self.assertEqual(argv[argv.index("--tools") + 1], "Read,Grep,Glob")
+        self.assertIn("--disallowedTools", argv)
+        self.assertIn("ReportFindings", argv)
+        self.assertIn("--setting-sources", argv)
+        self.assertEqual(argv[argv.index("--setting-sources") + 1], "")
+        self.assertIn("--strict-mcp-config", argv)
+        self.assertIn("--no-session-persistence", argv)
+
+    def test_input_only_keeps_empty_tools_and_stdin_prompt(self):
+        captured = {}
+
+        def _fake_run(args, **kwargs):
+            captured["args"] = list(args)
+            captured["kwargs"] = dict(kwargs)
+            return mock.MagicMock(returncode=0, stdout='{"result": "{\\"ok\\": true}"}', stderr="")
+
+        with mock.patch.object(claude_runner.subprocess, "run", side_effect=_fake_run):
+            claude_runner.run("analyze only", cwd="/tmp", model="claude-sonnet-5-5", effort="", input_only=True)
+
+        argv = captured["args"]
+        self.assertEqual(argv[argv.index("--tools") + 1], "")
+        self.assertEqual(argv[argv.index("--setting-sources") + 1], "")
+        self.assertIn("--strict-mcp-config", argv)
+        self.assertIn("--no-session-persistence", argv)
+        self.assertEqual(captured["kwargs"].get("input"), "analyze only")

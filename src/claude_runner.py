@@ -14,7 +14,9 @@ MODEL = CFG["claude_model"]
 EFFORT = CFG.get("claude_effort")  # low|medium|high|xhigh|max, None = 기본
 
 READONLY_ALLOWED = ["Read", "Grep", "Glob"]
-DISALLOWED = ["Write", "Edit", "Bash", "NotebookEdit", "WebFetch", "WebSearch"]
+# ReportFindings(Claude Code 내장 리뷰 보고 도구)가 노출되면 모델이 JSON 대신 도구를 호출하고
+# 최종 텍스트에 산문만 남겨 ClaudeParseError 가 반복된다. --tools 화이트리스트와 함께 이중 차단한다.
+DISALLOWED = ["Write", "Edit", "Bash", "NotebookEdit", "WebFetch", "WebSearch", "ReportFindings"]
 
 # 느린 엔진이 더 짧은 상한을 갖고 있었다 — codex 는 1200s 인데 claude 는 900s 였고,
 # #10066 리뷰가 872s·908s·983s 로 그 경계에 걸려 간헐 실패했다. 큰 PR 에서
@@ -48,8 +50,11 @@ def run(prompt: str, cwd: str = None, add_dir: str = None, timeout: int = None,
         args += ["--tools", "", "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence"]
     else:
         args = [CLAUDE, "-p", prompt, "--output-format", "json", "--model", mdl,
-                "--permission-mode", "bypassPermissions", "--allowedTools", *READONLY_ALLOWED,
-                "--disallowedTools", *DISALLOWED]
+                "--permission-mode", "bypassPermissions",
+                "--tools", ",".join(READONLY_ALLOWED),
+                "--allowedTools", *READONLY_ALLOWED,
+                "--disallowedTools", *DISALLOWED,
+                "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence"]
     eff = EFFORT if effort is None else effort
     # 모델 effort 계약(Fable: medium/high, Opus: medium/high/xhigh) — 이전 카드의 빈 모델 + max 처럼
     # 실제 실행 모델(빈 값이면 config 기본)이 허용하지 않는 effort 는 허용 집합으로 맞춘다.
