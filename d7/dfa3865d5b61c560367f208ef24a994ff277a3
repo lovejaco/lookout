@@ -1,0 +1,28 @@
+guidelines/00-core/dedupe-and-ledger.md
+  h_f2387f3fa00215 6,12
+guidelines/00-core/scope-and-blocking.md
+  h_f2387f3fa00215 39,49,69
+guidelines/00-core/verification-and-closure.md
+  h_f2387f3fa00215 17
+guidelines/30-stages/verify.md
+  h_f2387f3fa00215 19
+src/handler.py
+  h_f2387f3fa00215 81-86,1270-1275,1326,1336-1340,1428-1437,1452,1584,1623,1677-1680
+src/reviewer.py
+  h_f2387f3fa00215 877-914,1376-1381,1393,1407-1411
+src/verifier.py
+  h_f2387f3fa00215 67-68,402-421
+tests/test_r7_unchanged_followup.py
+  h_f2387f3fa00215 1-185
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "d7dfa3865d5b61c560367f208ef24a994ff277a3",
+  "prompts": {},
+  "humans": {
+    "h_f2387f3fa00215": {
+      "author": "syim@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}
