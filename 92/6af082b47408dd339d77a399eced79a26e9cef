@@ -1,0 +1,16 @@
+src/claude_runner.py
+  h_f2387f3fa00215 17-19,53-57
+tests/test_parse_json.py
+  h_f2387f3fa00215 3,81-124
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "926af082b47408dd339d77a399eced79a26e9cef",
+  "prompts": {},
+  "humans": {
+    "h_f2387f3fa00215": {
+      "author": "syim@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}
