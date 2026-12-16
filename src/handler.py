@@ -78,6 +78,12 @@ def _parse_line_span(line_val) -> tuple[int, int] | None:
     return lo, hi
 
 
+# R7: 지난 리뷰 이후 바뀌지 않은 줄에서 새로 나온 차단 후보 표시. 강등은 검증 단계가
+# harm_class를 확인한 뒤 결정한다(보안·개인정보는 유지). 새 body 키를 만들면 재검증의
+# 본문 동일성 비교가 흔들리므로 기존 rule_demote_reasons에 실어 보낸다.
+R7_PENDING_REASON = "R7_pending_unchanged_since_last_review"
+
+
 def _line_in_hunks(span: tuple[int, int] | None, hunks: list[tuple[int, int]] | None) -> bool:
     if span is None or not hunks:
         return False
@@ -1261,6 +1267,12 @@ def _resolve_converge_verdicts(slot_outputs: dict[str, dict]) -> list[dict]:
     return resolved
 
 
+def _merged_unchanged_since_review(keeper: dict, dropper: dict) -> bool:
+    """R7 표시 병합: 차단 후보 중 하나라도 바뀐 줄에 걸리면 표시를 푼다(비차단 후보는 무시)."""
+    blocking = [c for c in (keeper, dropper) if c["blocking_level"] == "blocking"]
+    return bool(blocking) and all(c.get("_unchanged_since_review") for c in blocking)
+
+
 def _carry_higher_blocking_level(keeper: dict, dropper: dict) -> dict | None:
     """Preserve the highest R1-R5-verified blocking_level across merged slots (M5).
 
@@ -1311,6 +1323,7 @@ def synthesize_review(
     legacy_hash_aliases: prdiff.FileHashAliases | None = None,
     post_approval_changed_hunks: dict[str, list[tuple[int, int]]] | None = None,
     post_approval_changed_files: set[str] | None = None,
+    post_review_changed_hunks: dict[str, list[tuple[int, int]]] | None = None,
     repo_policy: dict | None = None,
     guidelines_dir: str | None = None,
     run_json_fn: Callable | None = None,
@@ -1320,6 +1333,11 @@ def synthesize_review(
 ) -> dict:
     """Apply deterministic filtering, R1-R5 demotion, closed_by_decision protection,
     and conditional 1-call multi-slot merge (0 LLM calls unless cross-slot overlap pairs exist).
+
+    `post_review_changed_hunks` maps each file already reviewed in a completed attempt to the
+    new-side hunks changed since that attempt's head (`[]` = unchanged). A new blocking
+    candidate outside those hunks is tagged with `R7_PENDING_REASON`; files absent from the
+    map (never reviewed, baseline unreachable) are left alone.
     """
     repo = plan["repo"]
     pr = plan["pr_number"]
@@ -1407,6 +1425,16 @@ def synthesize_review(
                 rejected.append({"fp": fp, "slot": slot, "reason": "converge_non_blocking_suppressed"})
                 continue
 
+            # R7: 원장에 없는 새 차단 후보가 지난 리뷰 이후 미변경 줄에만 걸리는지 기록
+            cand["_unchanged_since_review"] = bool(
+                level == "blocking"
+                and prior is None
+                and plan.get("is_followup_turn")
+                and post_review_changed_hunks is not None
+                and cand["file"] in post_review_changed_hunks
+                and not _line_in_hunks(_parse_line_span(cand["line"]), post_review_changed_hunks[cand["file"]])
+            )
+
             normalized.append(cand)
 
     # Step 1: exact-fp deterministic merge (0 LLM calls; preserves max verified blocking_level per M5)
@@ -1421,6 +1449,7 @@ def synthesize_review(
             for s in cand["source_slots"]:
                 if s not in existing["source_slots"]:
                     existing["source_slots"].append(s)
+            existing["_unchanged_since_review"] = _merged_unchanged_since_review(existing, cand)
             carry = _carry_higher_blocking_level(existing, cand)
             if carry:
                 merge_decisions.append({
@@ -1552,6 +1581,7 @@ def synthesize_review(
             for s in dropper["source_slots"]:
                 if s not in keeper["source_slots"]:
                     keeper["source_slots"].append(s)
+            keeper["_unchanged_since_review"] = _merged_unchanged_since_review(keeper, dropper)
             carry = _carry_higher_blocking_level(keeper, dropper)
             dropped_indices.add(drop_idx)
             rec = {
@@ -1590,7 +1620,7 @@ def synthesize_review(
     nit_count = 0
     for f in merged:
         if len(final_findings) >= max_findings:
-            rejected.append({"fp": f["fp"], "reason": "max_findings_cap"})
+            rejected.append({"fp": f["fp"], "reason": "max_findings_cap", "blocking_level": f["blocking_level"]})
             continue
         bl = f["blocking_level"]
         if bl == "nit":
@@ -1643,6 +1673,10 @@ def synthesize_review(
         if f["blocking_level"] == "blocking"
         and any(prev_fp != f["fp"] for prev_fp in prior_blocking_by_file.get(f["file"], ()))
     })
+
+    for f in merged:
+        if f.pop("_unchanged_since_review", False) and f["blocking_level"] == "blocking":
+            f["rule_demote_reasons"] = [R7_PENDING_REASON]
 
     blocking_count = sum(1 for f in final_findings if f["blocking_level"] == "blocking")
     non_blocking_count = sum(1 for f in final_findings if f["blocking_level"] == "non_blocking")

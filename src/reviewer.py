@@ -874,6 +874,44 @@ def refresh_author_decisions(c, card):
             worktree.remove_worktree(card["repo"], wt)
 
 
+def _changed_hunks_since_last_review(c, repo: str, pr: int, head: str) -> dict[str, list[tuple[int, int]]]:
+    """Map each already-reviewed file to the new-side hunks changed since it was last reviewed.
+
+    The baseline per file is the head of the latest completed attempt that actually packed
+    that file. Files never packed, or whose baseline commit is unreachable, are omitted so R7
+    leaves them alone. Returns `{}` when the latest completed attempt dropped a blocking
+    candidate to the findings cap, since that candidate is expected to come back this turn.
+    """
+    rows = c.execute(
+        "SELECT attempt_id, head_sha, included_file_hashes FROM review_attempts "
+        "WHERE repo=? AND pr_number=? AND status='completed' ORDER BY seq",
+        (repo, pr),
+    ).fetchall()
+    if rows and c.execute(
+        "SELECT 1 FROM events WHERE type='hybrid_blocking_capped' AND key=? LIMIT 1",
+        (rows[-1]["attempt_id"],),
+    ).fetchone():
+        return {}
+    baseline: dict[str, str] = {}
+    for row in rows:
+        try:
+            included = _json.loads(row["included_file_hashes"] or "{}")
+        except ValueError:
+            continue
+        if isinstance(included, dict) and row["head_sha"]:
+            for path in included:
+                baseline[path] = row["head_sha"]
+    out: dict[str, list[tuple[int, int]]] = {}
+    hunks_by_head: dict[str, dict | None] = {}
+    for path, base_head in baseline.items():
+        if base_head not in hunks_by_head:
+            hunks_by_head[base_head] = worktree.changed_hunks_between(repo, base_head, head)
+        changed = hunks_by_head[base_head]
+        if changed is not None:
+            out[path] = changed.get(path, [])
+    return out
+
+
 def _process_hybrid(c, card, repo_policy: dict):
     """v2.1 hybrid review pipeline (code profile only; deterministic planning + isolated slots)."""
     repo, pr, head = card["repo"], card["pr_number"], card["head_sha"]
@@ -1335,6 +1373,12 @@ def _process_hybrid(c, card, repo_policy: dict):
             repo, approval_state["approved_head_sha"], head
         )
 
+    # R7: 파일별로 마지막에 실제 검토된 완료 턴의 head 이후 바뀐 줄만 계산한다
+    post_review_changed_hunks = None
+    # 수동 재리뷰(force_full_scan)는 전체를 다시 보라는 요청이므로 적용하지 않는다.
+    if CFG.get("demote_unchanged_followup_blocking", True) and not force_full_scan:
+        post_review_changed_hunks = _changed_hunks_since_last_review(c, repo, pr, head)
+
     existing_rows = [dict(r) for r in c.execute(
         "SELECT * FROM findings WHERE repo=? AND pr_number=?", (repo, pr)
     ).fetchall()]
@@ -1346,6 +1390,7 @@ def _process_hybrid(c, card, repo_policy: dict):
         previous_file_hashes=prev_hashes,
         legacy_hash_aliases=legacy_hash_aliases,
         post_approval_changed_hunks=post_approval_changed_hunks,
+        post_review_changed_hunks=post_review_changed_hunks,
         repo_policy=repo_policy,
         merge_stage_cfg_override=(
             # 단일 엔진 고정: 병합도 고정 엔진 + 찍힌(검증된) Base 모델로 — 다른 엔진(claude/opus)을 부르지 않는다
@@ -1359,6 +1404,11 @@ def _process_hybrid(c, card, repo_policy: dict):
             if use_auto_pool else None
         ),
     )
+    capped_blocking = [r["fp"] for r in syn["rejected"]
+                       if r.get("reason") == "max_findings_cap" and r.get("blocking_level") == "blocking"]
+    if capped_blocking:
+        # R7: 상한에 밀린 차단 후보는 다음 턴에 미변경 줄에서 다시 나오므로 그 턴은 강등하지 않는다
+        db.log_event(c, "hybrid_blocking_capped", card["key"], {"fps": capped_blocking})
     if len(planned_slots) >= 2:
         progress.record_stage_timing(c, card["key"], "merge", time.time() - t_merge, tier=plan["tier"])
     review_store.write_turn_json(repo, pr, seq, "synthesis.json", syn)

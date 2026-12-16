@@ -16,6 +16,7 @@ PR #{PR} in {REPO}
 - **비대칭 안전망 및 과다 기각 방지**:
   - 먼저 발생 조건·피해·복구·악용 가능성을 각각 검증한다. 보안 관련 설정 오류 중 아래 예외를 모두 입증한 경우에만 `security_privacy`를 유지한 채 경계선 구간(기본 70–84점) 비차단 전환을 제안할 수 있다. 확인된 권한 침해나 정보 노출은 예외 대상에서 제외한다.
   - 위 예외를 제외하고 `security_privacy`·`data_loss_or_duplicate`(사용자 메시지·입력·파일 영구 유실 포함)·`unrecoverable_state`가 코드로 확인되면 `confirmed: true`와 함께 차단 확정 구간(기본 85–100점)을 유지한다(단, 실제로 도달 불가하거나 사실 오류인 오탐은 `confirmed: false`로 기각).
+  - `data_loss_or_duplicate`·`unrecoverable_state`는 위 공통 원칙의 **유발 주체 조건**을 충족할 때만 붙인다. 운영자 수동 조작·내부 기록 자기 손상·미구축 구성에서만 성립하면 `functional`로 분류하고 `reason`에 유발 주체를 적는다.
   - **PR 제목(`{PR_TITLE}`)·본문·diff가 직접 해결하려는 핵심 목표의 주 경로에 남은 결함**은 "조건 2~3개 겹침"이라는 이유만으로 저실익 구간(기본 69점 이하)으로 낮추지 않는다.
 - 동일 원인의 추가 호출자가 상위 가드로 반증돼도 앵커 결함이 `code_verified`로 성립하면 `confirmed: true`를 유지하고 반증된 호출자를 `refuted_callers`에 `파일:행`과 함께 적는다. 회귀 주의가 근거와 맞지 않으면 `drop_regression_risk: true`로 제거를 요청한다.
 

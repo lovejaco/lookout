@@ -64,6 +64,8 @@ HIGH_HARM_CLASSES = frozenset({
 })
 SIGNAL_GATE_DEMOTE_CATEGORY = "low_practical_impact"
 SIGNAL_GATE_DEMOTE_REASON = "실무 실익 기준 경계선 참고로 전환"
+UNCHANGED_DEMOTE_CATEGORY = "unchanged_since_last_review"
+UNCHANGED_DEMOTE_REASON = "지난 리뷰 이후 바뀌지 않은 코드에서 새로 나온 지적입니다."
 _SEV_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 _FILE_LINE_RE = re.compile(r"[A-Za-z0-9_./-]+\.[A-Za-z0-9_]+:\d+")
 
@@ -396,6 +398,26 @@ def _apply_verify_result(
                         "demote_reason": updated_detail["demote_reason"],
                         "verify_reason": raw_reason,
                     }))
+
+            # R7: 지난 리뷰 이후 미변경 줄의 새 차단 후보는 참고 의견으로 낮춘다.
+            # 보안·개인정보와 harm_class 미분류는 차단을 유지한다.
+            if (status == "confirmed" and not demoted and not posted and cur_bl == "blocking"
+                    and handler.R7_PENDING_REASON in (detail.get("rule_demote_reasons") or [])
+                    and harm_cls in VALID_HARM_CLASSES and harm_cls != "security_privacy"):
+                updated_detail["blocking_level"] = "non_blocking"
+                updated_detail["demoted_from"] = "blocking"
+                updated_detail["demote_category"] = UNCHANGED_DEMOTE_CATEGORY
+                updated_detail["demote_reason"] = UNCHANGED_DEMOTE_REASON
+                final_bl = "non_blocking"
+                demoted = True
+                pending_events.append(("finding_verifier_demoted", {
+                    "fp": f["fp"], "from": "blocking", "to": "non_blocking",
+                    "rule": "R7_unchanged_since_last_review",
+                    "demote_category": UNCHANGED_DEMOTE_CATEGORY,
+                    "harm_class": harm_cls,
+                    "signal_score": sig_score,
+                    "demote_reason": UNCHANGED_DEMOTE_REASON,
+                }))
 
     # S5: commit final status, blocking_level, and body atomically in a single UPDATE
     if hybrid and (demoted or updated_detail != detail):
