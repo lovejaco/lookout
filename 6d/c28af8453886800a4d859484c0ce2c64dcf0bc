@@ -1,0 +1,40 @@
+src/dashboard.py
+  h_f2387f3fa00215 565,637-644,3667-3686,3746-3757
+src/fork_ext/__init__.py
+  h_f2387f3fa00215 1-15
+src/fork_ext/doc_decision/__init__.py
+  h_f2387f3fa00215 1-28
+src/fork_ext/doc_decision/client.py
+  h_f2387f3fa00215 1-267
+src/fork_ext/doc_decision/config.py
+  h_f2387f3fa00215 1-123
+src/fork_ext/doc_decision/context.py
+  h_f2387f3fa00215 1-130
+src/fork_ext/doc_decision/hooks.py
+  h_f2387f3fa00215 1-472
+src/fork_ext/doc_decision/prompts.py
+  h_f2387f3fa00215 1-356
+src/fork_ext/doc_decision/ui.css
+  h_f2387f3fa00215 1-20
+src/fork_ext/doc_decision/ui.js
+  h_f2387f3fa00215 1-281
+src/reviewer.py
+  h_f2387f3fa00215 1810-1824
+src/ui/__init__.py
+  h_f2387f3fa00215 117-130
+src/verifier.py
+  h_f2387f3fa00215 707-719
+tests/test_fork_doc_decision.py
+  h_f2387f3fa00215 1-1241
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "6dc28af8453886800a4d859484c0ce2c64dcf0bc",
+  "prompts": {},
+  "humans": {
+    "h_f2387f3fa00215": {
+      "author": "syim@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}
