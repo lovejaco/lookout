@@ -2133,6 +2133,45 @@ with db.connect() as c, \\
             self.assertEqual(len(posted), 1)
             self.assertEqual(c.execute("SELECT comment_id FROM findings WHERE id=?", (fid,)).fetchone()["comment_id"], new_url)
 
+    def test_doc_review_developer_agentic_focus_check_placement_and_tokens(self):
+        """Slice 1: 개발·에이전틱 코딩 4축 점검 문단은 Mode rules 끝과 Finding rules: 사이에만 둔다."""
+        with open(os.path.join(prompt_tpl.PROMPTS_DIR, "doc_review.md"), encoding="utf-8") as f:
+            raw = f.read()
+        # 렌즈 삽입 앵커(템플릿 꼬리)는 정확히 1회여야 한다.
+        self.assertEqual(raw.count("\nFinding rules:\n"), 1)
+        heading = "\nDeveloper & agentic-coding focus check:\n"
+        self.assertEqual(raw.count(heading), 1)
+        mode_end = raw.index("- `summary_only`: do not emit findings.")
+        focus_at = raw.index(heading)
+        finding_at = raw.index("\nFinding rules:\n")
+        self.assertLess(raw.index("Mode rules:"), mode_end)
+        self.assertLess(mode_end, focus_at)
+        self.assertLess(focus_at, finding_at)
+        focus_block = raw[focus_at:finding_at]
+        self.assertIn(
+            "Mode rules above and Anti-over-inference rules under Finding rules below take precedence; "
+            "do not apply this check in `summary_only` mode.",
+            focus_block,
+        )
+        for axis in ("1. Internal or cross-document contradiction",
+                     "2. Unclosed decision branches",
+                     "3. Missing or conflicting implementation contracts",
+                     "4. State-transition, cancellation/rollback"):
+            self.assertIn(axis, focus_block)
+        # Decision 2 전용 플레이스홀더는 Slice 1에 없다.
+        self.assertNotRegex(raw, r"\{(?:DOC_DECISION|D2|FOCUS_LENS)[A-Z_]*\}")
+        rendered = prompt_tpl.render(
+            "doc_review.md",
+            REPO=REPO, PR=PR, TITLE="t", AUTHOR="a", HEAD=HEAD, DIFF="d", FILES="f",
+            CONVERSATION="c", PRIOR_FINDINGS="p", AUTHOR_NOTES="n", MAX_FINDINGS=6,
+            MAX_SHOULD_FIX=2, REVIEW_MODE="artifact_consistency", PLAN_JSON="{}",
+            DOC_CONTEXT="ctx",
+        )
+        import re as _re
+        self.assertEqual(_re.findall(r"\{[A-Z][A-Z_]+\}", rendered), [])
+        self.assertIn("Respect `6` and `2` ceilings", rendered)
+        self.assertEqual(rendered.count("\nFinding rules:\n"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

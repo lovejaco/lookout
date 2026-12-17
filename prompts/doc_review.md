@@ -41,6 +41,15 @@ Mode rules:
   requirements, including happy/error/edge/regression cases.
 - `summary_only`: do not emit findings. Summarize why human review is needed.
 
+Developer & agentic-coding focus check:
+Mode rules above and Anti-over-inference rules under Finding rules below take precedence; do not apply this check in `summary_only` mode.
+Before finalizing findings, verify with direct textual evidence in the changed or same-epic docs whether any of these high-impact implementation blockers exist:
+1. Internal or cross-document contradiction (conflicting rules, thresholds, conditions, or assignment units across PRD/Spec/Feature/design docs).
+2. Unclosed decision branches where a coding agent implementing without follow-up questions would have to guess between 2+ incompatible behaviors.
+3. Missing or conflicting implementation contracts already referenced or promised in the docs (flag/key names, value formats, save/delete rules, data-source bindings) — do not speculate on unstated backend/DB internals or require downstream artifacts in `prd_quality` mode.
+4. State-transition, cancellation/rollback, cache/expiry, or error/edge-case logic gaps and stale deleted-UI/feature references.
+Respect `{MAX_FINDINGS}` and `{MAX_SHOULD_FIX}` ceilings and omit anything lacking direct textual proof.
+
 Finding rules:
 - Evidence is mandatory. Use changed files or same-epic artifacts only.
 - Do not cite inaccessible external links, Jira, or Figma as evidence. You may
