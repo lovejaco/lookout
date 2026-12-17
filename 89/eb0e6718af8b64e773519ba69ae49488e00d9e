@@ -1,0 +1,24 @@
+src/handler.py
+  h_f2387f3fa00215 1084,1504,1559-1560,1709
+src/progress.py
+  h_f2387f3fa00215 121,135,187
+src/reviewer.py
+  h_f2387f3fa00215 1061-1065,1222-1223,1266,1324,1347,1424-1427
+src/verifier.py
+  h_f2387f3fa00215 445
+tests/test_handler.py
+  h_f2387f3fa00215 351-353
+tests/test_stage_timing_effort.py
+  h_f2387f3fa00215 1-50
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "89eb0e6718af8b64e773519ba69ae49488e00d9e",
+  "prompts": {},
+  "humans": {
+    "h_f2387f3fa00215": {
+      "author": "syim@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}
