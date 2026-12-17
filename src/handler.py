@@ -1081,7 +1081,7 @@ def run_review_slots(
                 output=raw, root=reviews_root,
             )
             _emit_slot(slot, "done", {
-                "engine": eng, "model": model, "prompt_chars": pchars,
+                "engine": eng, "model": model, "effort": effort, "prompt_chars": pchars,
                 "elapsed_sec": elapsed_s, "cached": False,
             })
             return slot, raw
@@ -1501,6 +1501,7 @@ def synthesize_review(
                     })
 
     merge_llm_calls = 0
+    merge_model: dict = {}
     dropped_indices: set[int] = set()
 
     if overlap_pairs:
@@ -1555,6 +1556,8 @@ def synthesize_review(
                 cause=exc,
             ) from exc
         merge_llm_calls = 1
+        merge_model = {"engine": merge_engine, "model": merge_kwargs.get("model") or "",
+                       "effort": merge_kwargs.get("effort") or ""}
         dec_map = {
             str(d.get("pair_id")): d
             for d in (merge_out.get("decisions") or [])
@@ -1703,4 +1706,5 @@ def synthesize_review(
         "merge_decisions": merge_decisions,
         "converge_verdicts": converge_verdicts,
         "handler_merge_llm_calls": merge_llm_calls,
+        "handler_merge_model": merge_model,
     }

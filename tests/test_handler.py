@@ -348,6 +348,9 @@ class HandlerTest(unittest.TestCase):
         )
         self.assertEqual(syn["handler_merge_llm_calls"], 1)
         self.assertEqual(len(merge_calls), 1)
+        # 병합에 실제로 쓴 엔진·모델·추론 강도가 시간 기록용으로 함께 나온다
+        self.assertEqual(syn["handler_merge_model"]["engine"], merge_calls[0])
+        self.assertEqual(set(syn["handler_merge_model"]), {"engine", "model", "effort"})
         self.assertEqual(len(syn["findings"]), 1)
         self.assertEqual(syn["findings"][0]["rule"], "null-token")
         self.assertEqual(syn["findings"][0]["blocking_level"], "non_blocking")  # no consensus upgrade!

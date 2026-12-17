@@ -1058,7 +1058,11 @@ def _process_hybrid(c, card, repo_policy: dict):
                     stage_model_settings=lens_model_settings,
                 )
                 if review_lens.get("status") == "generated":
-                    progress.record_stage_timing(c, card["key"], "lens", time.time() - t_lens, tier=pre_meta["tier"])
+                    lens_eng, lens_model, lens_effort = (str(review_lens.get("model") or "").split("/") + ["", "", ""])[:3]
+                    progress.record_stage_timing(
+                        c, card["key"], "lens", time.time() - t_lens, tier=pre_meta["tier"],
+                        engine=lens_eng, model=lens_model, effort=lens_effort,
+                    )
                 if review_lens.get("status") == "fallback":
                     db.log_event(c, "review_lens_fallback", card["key"], {"error": review_lens.get("error", "")})
                 elif review_lens.get("status") in ("generated", "cached"):
@@ -1215,6 +1219,8 @@ def _process_hybrid(c, card, repo_policy: dict):
 
     newest_reply = ghclient.replies_digest(author_replies)
 
+    closure_run: dict = {}   # 마지막 해소 확인에 실제로 쓴 엔진·모델·추론 강도 (시간 기록용)
+
     def _run_hybrid_closure(targets: list, slot_name: str) -> set[str]:
         filtered = [
             pf for pf in targets
@@ -1257,6 +1263,7 @@ def _process_hybrid(c, card, repo_policy: dict):
             res_cl = guidelines.resolve_slot_model(gpolicy["stages"]["closure"], repo_policy=repo_policy)
         cl_eng = res_cl["resolved"]["engine"]
         cl_opts = engines.runner_opts(cl_eng, res_cl["resolved"]["model"], res_cl["resolved"]["effort"])
+        closure_run.update(engine=cl_eng, model=cl_opts.get("model") or "", effort=cl_opts.get("effort") or "")
         wt_cl = None
         try:
             wt_cl = worktree.make_worktree(repo, pr, head, cl_eng, attempt_id=card["key"], slot=slot_name)
@@ -1314,7 +1321,7 @@ def _process_hybrid(c, card, repo_policy: dict):
         judged |= _run_hybrid_closure(pre_closure_targets, "closure")
         progress.record_stage_timing(
             c, card["key"], "closure", time.time() - t_cl,
-            tier=plan["tier"], items=len(pre_closure_targets),
+            tier=plan["tier"], items=len(pre_closure_targets), **closure_run,
         )
     else:
         judged |= _run_hybrid_closure(pre_closure_targets, "closure")
@@ -1337,6 +1344,7 @@ def _process_hybrid(c, card, repo_policy: dict):
                 "elapsed_sec": info.get("elapsed_sec", 0.1),
                 "engine": info.get("engine", ""),
                 "model": info.get("model", ""),
+                "effort": info.get("effort", ""),
                 "tier": plan["tier"],
                 "prompt_chars": info.get("prompt_chars", 0),
             }
@@ -1413,7 +1421,10 @@ def _process_hybrid(c, card, repo_policy: dict):
         # R7: 상한에 밀린 차단 후보는 다음 턴에 미변경 줄에서 다시 나오므로 그 턴은 강등하지 않는다
         db.log_event(c, "hybrid_blocking_capped", card["key"], {"fps": capped_blocking})
     if len(planned_slots) >= 2:
-        progress.record_stage_timing(c, card["key"], "merge", time.time() - t_merge, tier=plan["tier"])
+        progress.record_stage_timing(
+            c, card["key"], "merge", time.time() - t_merge, tier=plan["tier"],
+            **(syn.get("handler_merge_model") or {}),
+        )
     review_store.write_turn_json(repo, pr, seq, "synthesis.json", syn)
 
     # Apply converge-deep dual-slot verdicts strictly to injected open_blocking_rows (F4 + M3 + N2)

@@ -442,6 +442,7 @@ def _apply_verify_result(
     progress.record_stage_timing(
         c, card["key"], "verify", item_elapsed,
         engine=item_engine, model=(item_opts or {}).get("model") or "",
+        effort=(item_opts or {}).get("effort") or "",
     )
     progress.update_card_progress(c, card["id"], {
         "done": done_count, "total": total,
