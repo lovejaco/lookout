@@ -704,6 +704,19 @@ def process(c, card):
                 "prompt": prompt, "engine": item_engine, "opts": item_opts,
             })
 
+        # [fork-only: doc_decision]
+        if is_doc and work_items:
+            try:
+                from .fork_ext.doc_decision import hooks as _dd_hooks
+                _dd_verify = _dd_hooks.on_verify(
+                    c=c, card=card, meta=meta, wt=wt, raw_diff=raw_diff,
+                    head=head, work_items=work_items,
+                )
+                if isinstance(_dd_verify, dict):
+                    db.merge_payload(c, card["id"], {"doc_decision_verify": _dd_verify})
+            except Exception:  # noqa: BLE001 — fork fail-open / detach no-op
+                pass
+
         max_workers = _verify_concurrency(len(work_items)) if hybrid else 1
         if not hybrid or max_workers <= 1:
             for idx, item in enumerate(work_items):

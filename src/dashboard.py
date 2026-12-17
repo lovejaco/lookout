@@ -562,7 +562,7 @@ def build_board():
                 risk_signals=ap_risks,
             )
             pipeline = profiles.pipeline_of(card)
-            out.append({
+            card_out = {
                 "pathway_audit_invalid": bool(meta.get("pathway_audit_invalid")),
                 "progress": card_progress,
                 "pipeline": pipeline,
@@ -634,7 +634,14 @@ def build_board():
                             "pending": clo.get("dismiss_pending", 0) + clo.get("defer_pending", 0)},
                 "closure_history": closure_history_by_pr.get(pr_key, []),
                 "error": err,
-            })
+            }
+            # [fork-only: doc_decision]
+            try:
+                from .fork_ext.doc_decision import hooks as _dd_hooks
+                _dd_hooks.enrich_card(card_out, meta, card)
+            except Exception:  # noqa: BLE001 — fork fail-open / detach no-op
+                pass
+            out.append(card_out)
         return out
 
 
@@ -3657,6 +3664,26 @@ class Handler(BaseHTTPRequestHandler):
                 run_id = (params.get("run_id") or [None])[0]
                 code, payload = guideline_api.get_guideline_test(run_id)
                 self._send(code, json.dumps(payload, ensure_ascii=False))
+        elif path == "/api/fork/doc-decision":
+            # [fork-only: doc_decision] 모듈 부재 404 → 권한 403 → 런타임 실패 500
+            try:
+                from .fork_ext.doc_decision import hooks as _dd_hooks
+            except ImportError:
+                self._send(404, "{}")
+                return
+            except Exception:  # noqa: BLE001 — fork fail-open
+                self._send(500, '{"ok":false,"error":"doc_decision_error"}')
+                return
+            if not mutation_allowed(self.client_address[0], self.headers.get("X-Lookout-Action", ""),
+                                    self.headers.get("Origin", ""), self.headers.get("Host", "")):
+                self._send(403, '{"ok":false}')
+                return
+            try:
+                code, payload = _dd_hooks.handle_get()
+                body = json.dumps(payload, ensure_ascii=False)
+            except Exception:  # noqa: BLE001 — fork fail-open
+                code, body = 500, '{"ok":false,"error":"doc_decision_error"}'
+            self._send(code, body)
         else:
             self._send(404, "{}")
 
@@ -3715,6 +3742,18 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/guidelines/test/cancel":
             code, payload = guideline_api.post_guideline_test_cancel(data)
             self._send(code, json.dumps(payload, ensure_ascii=False))
+            return
+        if self.path == "/api/fork/doc-decision":
+            # [fork-only: doc_decision] 모듈 부재 404 · 런타임 실패 500
+            try:
+                from .fork_ext.doc_decision import hooks as _dd_hooks
+                code, payload = _dd_hooks.handle_post(data)
+                body = json.dumps(payload, ensure_ascii=False)
+            except ImportError:
+                code, body = 404, "{}"
+            except Exception:  # noqa: BLE001 — fork fail-open
+                code, body = 500, '{"ok":false,"error":"doc_decision_error"}'
+            self._send(code, body)
             return
         if self.path == "/api/refresh":
             self._send(200, json.dumps(refresh_poll(data.get("scope", "review"))))

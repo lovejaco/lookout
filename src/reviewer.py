@@ -1807,6 +1807,21 @@ def process(c, card):
                     REVIEW_MODE=plan["review_mode"], PLAN_JSON=doc_planner.dumps(plan),
                     DOC_CONTEXT=context,
                 )
+                # [fork-only: doc_decision]
+                try:
+                    from .fork_ext.doc_decision import hooks as _dd_hooks
+                    prompt, _dd_radar = _dd_hooks.on_review(
+                        c=c, card=card, plan=plan, wt=wt, raw_diff=raw_diff,
+                        changed_files=changed_files, head=head, prompt=prompt,
+                        prompt_max=prompt_max, prompt_sf=prompt_sf,
+                        template_name=profiles.prompt_name(policy, "review", engine),
+                    )
+                    if _dd_radar is not None:
+                        meta["doc_decision_radar"] = _dd_radar
+                    else:
+                        meta.pop("doc_decision_radar", None)
+                except Exception:  # noqa: BLE001 — fork fail-open / detach no-op
+                    meta.pop("doc_decision_radar", None)
         else:
             judged = _run_closure(c, card, priors, raw_diff, engine, wt, policy,
                                   author_identity, author_replies, opts=opts)

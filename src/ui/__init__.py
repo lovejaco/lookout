@@ -114,4 +114,17 @@ def build_html() -> str:
     tpl = _read("template.html")
     css = "\n".join(_read(name) for name in CSS_FILES)
     js = "\n".join(_read(name) for name in JS_FILES)
-    return tpl.replace("/*__CSS__*/", css).replace("/*__JS__*/", js)
+    html = tpl.replace("/*__CSS__*/", css).replace("/*__JS__*/", js)
+    # [fork-only: doc_decision] 코어 <script>와 분리된 별도 태그로 마지막 </body>·</head> 직전에만 주입
+    try:
+        from ..fork_ext import extra_ui_assets
+        extra_css, extra_js = extra_ui_assets()
+    except Exception:  # noqa: BLE001 — fork fail-open / detach no-op
+        extra_css, extra_js = "", ""
+    if extra_css:
+        pre, sep, post = html.rpartition("</head>")
+        html = f'{pre}<style data-fork-ext="doc_decision">\n{extra_css}\n</style>{sep}{post}' if sep else html
+    if extra_js:
+        pre, sep, post = html.rpartition("</body>")
+        html = f'{pre}<script data-fork-ext="doc_decision">\n{extra_js}\n</script>{sep}{post}' if sep else html
+    return html

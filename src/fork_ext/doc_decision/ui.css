@@ -1,0 +1,20 @@
+/* [fork-only: doc_decision] Decision 2 레이더·배지·설정 섹션 */
+.fdd-radar{border:1px solid var(--line);border-left:3px solid var(--accent);border-radius:10px;padding:9px 12px;margin:0 0 10px;background:var(--panel2)}
+.fdd-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.fdd-title{font-weight:750}
+.fdd-risk{font-weight:700;color:var(--accent)}
+.fdd-scores{display:flex;gap:12px;flex-wrap:wrap;font-size:12px;margin:6px 0 4px}
+.fdd-score{font-variant-numeric:tabular-nums}
+.fdd-axes{margin:4px 0 4px 18px;padding:0;font-size:12px;line-height:1.55}
+.fdd-foot{color:var(--muted);font-size:11.5px;line-height:1.5}
+.fdd-chip{display:inline-block;padding:1px 7px;border-radius:999px;border:1px solid var(--line);font-size:11px;color:var(--muted)}
+.fdd-chip.fdd-on{color:var(--accent);border-color:var(--accent)}
+.fdd-warn{color:#fbbf24;border-color:#fbbf24}
+.fdd-badges{display:inline-flex;gap:4px;margin-left:6px;align-items:center}
+.fdd-badge{display:inline-block;padding:0 6px;border-radius:6px;border:1px solid var(--line);font-size:11px;font-variant-numeric:tabular-nums}
+.fdd-v-blk{color:#fb7185;border-color:#fb7185}
+.fdd-v-sf{color:#fbbf24;border-color:#fbbf24}
+.fdd-v-rej{color:#9fabbe;border-color:#9fabbe}
+.fdd-settings .fdd-status{display:flex;gap:6px;flex-wrap:wrap;margin:4px 0 8px}
+.fdd-settings .fdd-row{display:flex;align-items:center;gap:8px;margin:0 0 8px;font-size:12.5px}
+.fdd-settings .fdd-row input[type=checkbox]{accent-color:var(--accent);width:15px;height:15px;margin:0}
