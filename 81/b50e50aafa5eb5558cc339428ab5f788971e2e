@@ -1,0 +1,28 @@
+guidelines/00-core/output-schema-converge.md
+  h_f2387f3fa00215 3
+src/engines.py
+  h_f2387f3fa00215 1443,1512-1516
+src/handler.py
+  h_f2387f3fa00215 10,856-859
+src/pr_classifier.py
+  h_f2387f3fa00215 16-18,271
+src/reviewer.py
+  h_f2387f3fa00215 1081-1082,1087,1099,1102
+tests/test_converge_primary_axis.py
+  h_f2387f3fa00215 1-59
+tests/test_hybrid_regressions.py
+  h_f2387f3fa00215 1765,1785,1794,1796,1799-1800
+tests/test_pr_classifier.py
+  h_f2387f3fa00215 122,124-126,128-130,132-134
+---
+{
+  "schema_version": "zax-attestation/1.2.0",
+  "base_commit_sha": "81b50e50aafa5eb5558cc339428ab5f788971e2e",
+  "prompts": {},
+  "humans": {
+    "h_f2387f3fa00215": {
+      "author": "syim@zigbang.com"
+    }
+  },
+  "attribution_source": "human_fallback"
+}
