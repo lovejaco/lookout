@@ -7,7 +7,7 @@ Responsibilities:
      reuse, global LLM concurrency cap, and fail-closed partial-slot error propagation.
   3. synthesize_review(): code-only demotion rules R1-R5, closed_by_decision suppression,
      follow-up nit suppression, multi-slot dedupe (calling merge LLM 1x ONLY when cross-slot
-     line-overlap pairs exist), and converge-deep (roundtrip >= 3) dual-slot verdict contract.
+     line-overlap pairs exist), and converge-deep (roundtrip >= 2) dual-slot verdict contract.
 """
 from __future__ import annotations
 
@@ -853,7 +853,10 @@ def plan_review(
                 "require_verified_model": bool(opts_in.get("require_verified_model")),
             }]
         elif auto_reviewers_fn is not None and not explicit_engine:
-            target_reviewers = list(auto_reviewers_fn(tier) or [])
+            # 수렴 판정은 두 관점이 일치해야 닫히므로 1차 관점도 심층 축으로 올린다
+            target_reviewers = list(
+                (auto_reviewers_fn(tier, converge_deep=True) if converge_deep else auto_reviewers_fn(tier)) or []
+            )
             # C1: never plan 0 reviewers for a non-sync active review tier
             if base_reviewers and not target_reviewers:
                 raise guidelines.ModelUnavailableError(

@@ -1078,11 +1078,13 @@ def _process_hybrid(c, card, repo_policy: dict):
     )
 
     # L2: pin auto-picked slot configs on first plan of an attempt so retries reuse cached slot outputs
-    def _pick_or_reuse_auto_reviewers(tier_name: str) -> list[dict]:
+    def _pick_or_reuse_auto_reviewers(tier_name: str, converge_deep: bool = False) -> list[dict]:
+        primary_axis = "deep" if converge_deep else ""
         pinned = meta.get("pinned_auto_slots")
         if (
             isinstance(pinned, dict)
             and pinned.get("tier") == tier_name
+            and (pinned.get("primary_axis") or "") == primary_axis
             and isinstance(pinned.get("reviewers"), list)
             and pinned["reviewers"]
         ):
@@ -1094,9 +1096,10 @@ def _process_hybrid(c, card, repo_policy: dict):
             c, gpolicy, tier_name, commit_state=True, repo_policy=repo_policy,
             prefer_exclude=(set(gap_lens.get("exclude_engines") or []) if gap_lens_mode else None),
             force_model_axis=("deep" if gap_lens_mode else ""),
+            primary_model_axis=primary_axis,
         )
         if picked:
-            meta["pinned_auto_slots"] = {"tier": tier_name, "reviewers": picked}
+            meta["pinned_auto_slots"] = {"tier": tier_name, "reviewers": picked, "primary_axis": primary_axis}
             _save_payload(c, card["id"], meta)
         return picked
 

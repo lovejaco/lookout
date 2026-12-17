@@ -1440,6 +1440,7 @@ def auto_reviewers_for_tier(
     agy_models_fn=None,
     prefer_exclude: set[str] | None = None,
     force_model_axis: str = "",
+    primary_model_axis: str = "",
 ) -> list[dict]:
     """Build tier reviewer slot configs strictly from registered + ready (+ repo-allowed) engines.
 
@@ -1508,7 +1509,11 @@ def auto_reviewers_for_tier(
         role = spec.get("role", default_role)
         slot_opts = resolve_auto_slot(
             c, eng, tier=tier, role=role, use_advanced=(role == "audit"),
-            model_axis=(forced_axis or spec.get("model_axis") or ""),
+            model_axis=(
+                forced_axis
+                or (primary_model_axis if default_role == "primary" else "")
+                or spec.get("model_axis") or ""
+            ),
             codex_models_fn=codex_models_fn, agy_models_fn=agy_models_fn,
         )
         entry = {

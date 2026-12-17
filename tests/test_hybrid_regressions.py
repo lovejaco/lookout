@@ -1762,7 +1762,7 @@ class HybridRegressionsTest(unittest.TestCase):
              mock.patch.object(ghclient, "_run", side_effect=lambda *a, **k: gh_calls.append(a)), \
              mock.patch.object(engines, "run_json", side_effect=fake_llm):
             code = mod.main()
-        self.assertEqual(code, 1)  # dry-run bundles produced on H1..H3, converged on H4
+        self.assertEqual(code, 1)  # dry-run bundles produced, converge_deep entered on H3
         self.assertEqual(gh_calls, [])  # m3: truly zero GitHub CLI calls in --local-repo mode
 
         # Verify ALL patched symbols restored cleanly
@@ -1782,7 +1782,7 @@ class HybridRegressionsTest(unittest.TestCase):
         self.assertIs(worktree.changed_files_between, orig_cf_between)
         self.assertIs(worktree.changed_hunks_between, orig_ch_between)
 
-        # Verify distinct file_diff_hashes across H1..H4, roundtrip_count==3, and Turn 4 entered converge_deep!
+        # Verify distinct file_diff_hashes across H1..H4, roundtrip_count==2, and Turn 3 entered converge_deep!
         with db.connect() as c:
             atts = c.execute(
                 "SELECT seq, head_sha, file_diff_hashes FROM review_attempts WHERE pr_number=730 ORDER BY seq"
@@ -1791,13 +1791,13 @@ class HybridRegressionsTest(unittest.TestCase):
             seen_hashes = [json.loads(a["file_diff_hashes"])["src/auth/session.ts"] for a in atts]
             self.assertEqual(len(set(seen_hashes)), 4)
             st = db.get_pr_review_state(c, "zigbang/ceo-client", 730)
-            self.assertEqual(st["roundtrip_count"], 3)
+            self.assertEqual(st["roundtrip_count"], 2)
         with open(
-            os.path.join(wd, "hybrid", "reviews", "zigbang", "ceo-client", "730", "turns", "turn-004", "plan.json"),
+            os.path.join(wd, "hybrid", "reviews", "zigbang", "ceo-client", "730", "turns", "turn-003", "plan.json"),
             encoding="utf-8",
         ) as f:
-            plan4 = json.load(f)
-        self.assertTrue(plan4["converge_deep"])
+            plan3 = json.load(f)
+        self.assertTrue(plan3["converge_deep"])
 
     def test_s16_dashboard_ui_blockers_drain_and_nit4_publish_dryrun(self):
         config.CFG["partial_review_blocks_lgtm"] = True

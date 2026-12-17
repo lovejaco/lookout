@@ -13,6 +13,9 @@ from pathlib import PurePosixPath
 
 from . import prdiff
 
+# 차단 지적 뒤 수정이 이 횟수 이상 오가면(= 3번째 리뷰부터) 심층 수렴 모드 대상이다
+CONVERGE_MIN_ROUNDTRIPS = 2
+
 
 def match_glob(path: str, pattern: str) -> bool:
     """Match a POSIX relative path against globs supporting `**/` at root or nested depths."""
@@ -265,7 +268,7 @@ def classify_pr(
     priority_ordered_files = [e[0] for e in ordered_entries]
 
     # Converge-deep mode (F4): evaluated freshly each turn (stateless)
-    converge_eligible = (roundtrip_count >= 3) and (open_blocking_count >= 1)
+    converge_eligible = (roundtrip_count >= CONVERGE_MIN_ROUNDTRIPS) and (open_blocking_count >= 1)
 
     # Deterministic tier selection in strict v2.1 priority order
     light_cfg = policy["tiers"]["light"]

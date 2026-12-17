@@ -119,19 +119,19 @@ class PrClassifierTest(unittest.TestCase):
         self.assertTrue(meta["is_sync_pr"])
         self.assertEqual(meta["tier"], "sync")
 
-    def test_converge_deep_activates_at_3_roundtrips_with_open_blocking_and_auto_exits(self):
+    def test_converge_deep_activates_at_2_roundtrips_with_open_blocking_and_auto_exits(self):
         diff = _make_diff([("src/utils/math.ts", ["export const add = (a, b) => a + b;"])])
+        m1 = self._classify(diff, roundtrip_count=1, open_blocking_count=1)
+        self.assertFalse(m1["converge_deep"])
+        self.assertEqual(m1["tier"], "standard")
+
         m2 = self._classify(diff, roundtrip_count=2, open_blocking_count=1)
-        self.assertFalse(m2["converge_deep"])
-        self.assertEqual(m2["tier"], "standard")
+        self.assertTrue(m2["converge_deep"])
+        self.assertEqual(m2["tier"], "multi_agent")
 
-        m3 = self._classify(diff, roundtrip_count=3, open_blocking_count=1)
-        self.assertTrue(m3["converge_deep"])
-        self.assertEqual(m3["tier"], "multi_agent")
-
-        m3_cleared = self._classify(diff, roundtrip_count=3, open_blocking_count=0)
-        self.assertFalse(m3_cleared["converge_deep"])
-        self.assertEqual(m3_cleared["tier"], "standard")
+        m2_cleared = self._classify(diff, roundtrip_count=2, open_blocking_count=0)
+        self.assertFalse(m2_cleared["converge_deep"])
+        self.assertEqual(m2_cleared["tier"], "standard")
 
     def test_unmatched_file_marks_uncertain_and_routes_to_standard(self):
         diff = _make_diff([("scripts/custom_tool.rb", ["puts 'hi'"])])
